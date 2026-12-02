@@ -320,6 +320,7 @@ impl super::Adapter {
 
         // ANGLE provides renderer strings like: "ANGLE (Apple, Apple M1 Pro, OpenGL 4.1)"
         let is_angle = renderer.contains("ANGLE");
+        let avoid_buffer_copies = Self::buffer_copies_crash(&renderer);
 
         let vertex_shader_storage_blocks = if supports_storage {
             let value =
@@ -587,8 +588,11 @@ impl super::Adapter {
         let mut private_caps = super::PrivateCapabilities::empty();
         private_caps.set(
             super::PrivateCapabilities::BUFFER_ALLOCATION,
-            extensions.contains("GL_EXT_buffer_storage")
-                || extensions.contains("GL_ARB_buffer_storage"),
+            (extensions.contains("GL_EXT_buffer_storage")
+                || extensions.contains("GL_ARB_buffer_storage"))
+                // Without immutable storage, mapped writes are emulated and reach the GPU
+                // buffer through `glBufferSubData`, not a copy from a staging buffer.
+                && !avoid_buffer_copies,
         );
         private_caps.set(
             super::PrivateCapabilities::SHADER_BINDING_LAYOUT,
@@ -827,6 +831,14 @@ impl super::Adapter {
         workarounds.set(
             super::Workarounds::EMULATE_BUFFER_MAP,
             cfg!(any(webgl, Emscripten)),
+        );
+
+        if avoid_buffer_copies {
+            log::debug!("Buffer uploads, clears and copies will use glBufferSubData");
+        }
+        workarounds.set(
+            super::Workarounds::AVOID_COPY_BUFFER_SUB_DATA,
+            avoid_buffer_copies,
         );
 
         let r = renderer.to_lowercase();
@@ -1263,6 +1275,17 @@ impl crate::Adapter for super::Adapter {
     }
 }
 
+impl super::Adapter {
+    /// Whether the driver's `glCopyBufferSubData` can crash the process.
+    ///
+    /// PowerVR Rogue GLES drivers (seen with GE8320, driver 1.13) run the copy on their
+    /// transfer queue, which now and then segfaults in `RGXQueueTransfer` on the first
+    /// copies an app makes.
+    fn buffer_copies_crash(renderer: &str) -> bool {
+        renderer.starts_with("PowerVR Rogue")
+    }
+}
+
 impl super::AdapterShared {
     pub(super) unsafe fn get_buffer_sub_data(
         &self,
@@ -1299,6 +1322,19 @@ unsafe impl Send for super::Adapter {}
 #[cfg(test)]
 mod tests {
     use super::super::Adapter;
+
+    #[test]
+    fn buffer_copies_crash_on_powervr_rogue_only() {
+        assert!(Adapter::buffer_copies_crash("PowerVR Rogue GE8320"));
+        assert!(Adapter::buffer_copies_crash("PowerVR Rogue GE8322"));
+        assert!(!Adapter::buffer_copies_crash(
+            "ANGLE (Imagination Technologies, PowerVR Rogue GE8320, OpenGL ES 3.2)"
+        ));
+        assert!(!Adapter::buffer_copies_crash("Mali-G52"));
+        assert!(!Adapter::buffer_copies_crash(
+            "AMD Radeon Graphics (radeonsi)"
+        ));
+    }
 
     #[test]
     fn test_version_parse() {
