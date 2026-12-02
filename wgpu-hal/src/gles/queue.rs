@@ -345,11 +345,15 @@ impl super::Queue {
                     // > source
                     //
                     // Instead, we'll upload zeroes into the buffer.
-                    let can_use_zero_buffer = self
+                    let can_use_zero_buffer = !self
                         .shared
-                        .private_caps
-                        .contains(PrivateCapabilities::INDEX_BUFFER_ROLE_CHANGE)
-                        || dst_target != glow::ELEMENT_ARRAY_BUFFER;
+                        .workarounds
+                        .contains(super::Workarounds::AVOID_COPY_BUFFER_SUB_DATA)
+                        && (self
+                            .shared
+                            .private_caps
+                            .contains(PrivateCapabilities::INDEX_BUFFER_ROLE_CHANGE)
+                            || dst_target != glow::ELEMENT_ARRAY_BUFFER);
 
                     if can_use_zero_buffer {
                         unsafe { gl.bind_buffer(glow::COPY_READ_BUFFER, Some(self.zero_buffer)) };
@@ -370,10 +374,20 @@ impl super::Queue {
                         }
                     } else {
                         unsafe { gl.bind_buffer(dst_target, Some(buffer)) };
-                        let zeroes = vec![0u8; (range.end - range.start) as usize];
-                        unsafe {
-                            gl.buffer_sub_data_u8_slice(dst_target, range.start as i32, &zeroes)
-                        };
+                        let size = (range.end - range.start).min(super::ZERO_BUFFER_SIZE as u64);
+                        let zeroes = vec![0u8; size as usize];
+                        let mut dst_offset = range.start;
+                        while dst_offset < range.end {
+                            let size = (range.end - dst_offset).min(size) as usize;
+                            unsafe {
+                                gl.buffer_sub_data_u8_slice(
+                                    dst_target,
+                                    dst_offset as i32,
+                                    &zeroes[..size],
+                                )
+                            };
+                            dst_offset += size as u64;
+                        }
                     }
                 }
                 None => {
@@ -406,6 +420,31 @@ impl super::Queue {
                 };
                 let size = copy.size.get() as usize;
                 match (src.raw, dst.raw) {
+                    (Some(ref src), Some(ref dst))
+                        if self
+                            .shared
+                            .workarounds
+                            .contains(super::Workarounds::AVOID_COPY_BUFFER_SUB_DATA) =>
+                    {
+                        let mut data = vec![0u8; size];
+                        unsafe { gl.bind_buffer(copy_src_target, Some(*src)) };
+                        unsafe {
+                            self.shared.get_buffer_sub_data(
+                                gl,
+                                copy_src_target,
+                                copy.src_offset as i32,
+                                &mut data,
+                            )
+                        };
+                        unsafe { gl.bind_buffer(copy_dst_target, Some(*dst)) };
+                        unsafe {
+                            gl.buffer_sub_data_u8_slice(
+                                copy_dst_target,
+                                copy.dst_offset as i32,
+                                &data,
+                            )
+                        };
+                    }
                     (Some(ref src), Some(ref dst)) => {
                         unsafe { gl.bind_buffer(copy_src_target, Some(*src)) };
                         unsafe { gl.bind_buffer(copy_dst_target, Some(*dst)) };

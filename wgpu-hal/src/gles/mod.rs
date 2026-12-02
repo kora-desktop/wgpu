@@ -270,6 +270,9 @@ bitflags::bitflags! {
         const MESA_I915_SRGB_SHADER_CLEAR = 1 << 0;
         /// Buffer map must emulated because it is not supported natively
         const EMULATE_BUFFER_MAP = 1 << 1;
+        /// `glCopyBufferSubData` can crash the driver: upload, clear and copy buffers
+        /// with `glBufferSubData` instead.
+        const AVOID_COPY_BUFFER_SUB_DATA = 1 << 2;
     }
 }
 
