@@ -2203,15 +2203,14 @@ impl super::Adapter {
         };
 
         #[cfg(unix)]
-        let external_memory_fd_fn =
-            if enabled_extensions.contains(&khr::external_memory_fd::NAME) {
-                Some(khr::external_memory_fd::Device::new(
-                    &self.instance.raw,
-                    &raw_device,
-                ))
-            } else {
-                None
-            };
+        let external_memory_fd_fn = if enabled_extensions.contains(&khr::external_memory_fd::NAME) {
+            Some(khr::external_memory_fd::Device::new(
+                &self.instance.raw,
+                &raw_device,
+            ))
+        } else {
+            None
+        };
 
         let naga_options = {
             use naga::back::spv;

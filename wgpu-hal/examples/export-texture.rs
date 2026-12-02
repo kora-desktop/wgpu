@@ -23,8 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         backend_options: wgpu_types::BackendOptions::default(),
         telemetry: None,
     };
-    let instance =
-        unsafe { <hal::api::Vulkan as hal::Api>::Instance::init(&instance_desc)? };
+    let instance = unsafe { <hal::api::Vulkan as hal::Api>::Instance::init(&instance_desc)? };
 
     // 2. Enumerate adapters (without a surface — headless).
     let adapters = unsafe { instance.enumerate_adapters(None) };
@@ -73,11 +72,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 4. Test texture formats — NV12 (8-bit) and P010-equivalent (16-bit).
     let test_cases: &[(wgpu_types::TextureFormat, u32, u32, &str)] = &[
-        (wgpu_types::TextureFormat::R8Unorm, 1920, 1080, "R8Unorm 1920x1080 (Y plane, 8-bit)"),
-        (wgpu_types::TextureFormat::Rg8Unorm, 960, 540, "Rg8Unorm 960x540 (UV plane, 8-bit)"),
-        (wgpu_types::TextureFormat::R16Unorm, 1920, 1080, "R16Unorm 1920x1080 (Y plane, 10-bit)"),
-        (wgpu_types::TextureFormat::Rg16Unorm, 960, 540, "Rg16Unorm 960x540 (UV plane, 10-bit)"),
-        (wgpu_types::TextureFormat::Rgba8Unorm, 1920, 1080, "Rgba8Unorm 1920x1080 (color)"),
+        (
+            wgpu_types::TextureFormat::R8Unorm,
+            1920,
+            1080,
+            "R8Unorm 1920x1080 (Y plane, 8-bit)",
+        ),
+        (
+            wgpu_types::TextureFormat::Rg8Unorm,
+            960,
+            540,
+            "Rg8Unorm 960x540 (UV plane, 8-bit)",
+        ),
+        (
+            wgpu_types::TextureFormat::R16Unorm,
+            1920,
+            1080,
+            "R16Unorm 1920x1080 (Y plane, 10-bit)",
+        ),
+        (
+            wgpu_types::TextureFormat::Rg16Unorm,
+            960,
+            540,
+            "Rg16Unorm 960x540 (UV plane, 10-bit)",
+        ),
+        (
+            wgpu_types::TextureFormat::Rgba8Unorm,
+            1920,
+            1080,
+            "Rgba8Unorm 1920x1080 (color)",
+        ),
     ];
 
     for (format, width, height, label) in test_cases {
