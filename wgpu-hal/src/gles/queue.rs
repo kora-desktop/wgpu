@@ -1141,6 +1141,9 @@ impl super::Queue {
                         None,
                     )
                 };
+                // The scissor test clips blits too; the pass's last scissor rect must not
+                // limit the resolve.
+                unsafe { gl.disable(glow::SCISSOR_TEST) };
                 unsafe {
                     gl.blit_framebuffer(
                         0,

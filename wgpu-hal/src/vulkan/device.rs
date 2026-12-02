@@ -408,7 +408,7 @@ pub struct DmaBufPlaneInfo {
 }
 
 /// Information returned when exporting a texture's backing memory as a file
-/// descriptor via [`Device::export_texture_memory_fd`].
+/// descriptor via [`super::Device::export_texture_memory_fd`].
 #[cfg(unix)]
 pub struct ExportedTextureMemory {
     /// POSIX file descriptor for the exported memory.
@@ -673,18 +673,17 @@ impl super::Device {
         // ImageDrmFormatModifierExplicitCreateInfoEXT, avoiding Vulkan choosing
         // a different row pitch that would cause striped/corrupted output.
         let plane_layout = vk::SubresourceLayout {
-            offset: 0,                         // plane offset handled at bind time
-            size: 0,                           // Vulkan ignores for explicit modifier
+            offset: 0, // plane offset handled at bind time
+            size: 0,   // Vulkan ignores for explicit modifier
             row_pitch: plane.stride as u64,
             array_pitch: 0,
             depth_pitch: 0,
         };
         let plane_layouts = [plane_layout];
 
-        let mut drm_modifier_info =
-            vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
-                .drm_format_modifier(plane.drm_modifier)
-                .plane_layouts(&plane_layouts);
+        let mut drm_modifier_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+            .drm_format_modifier(plane.drm_modifier)
+            .plane_layouts(&plane_layouts);
 
         let vk_info = vk::ImageCreateInfo::default()
             .image_type(conv::map_texture_dimension(desc.dimension))
@@ -700,11 +699,10 @@ impl super::Device {
             .push_next(&mut external_memory_image_info)
             .push_next(&mut drm_modifier_info);
 
-        let raw_image =
-            unsafe { self.shared.raw.create_image(&vk_info, None) }.map_err(|err| {
-                log::error!("vkCreateImage for DMA-BUF import failed: {err:?}");
-                super::map_host_device_oom_and_ioca_err(err)
-            })?;
+        let raw_image = unsafe { self.shared.raw.create_image(&vk_info, None) }.map_err(|err| {
+            log::error!("vkCreateImage for DMA-BUF import failed: {err:?}");
+            super::map_host_device_oom_and_ioca_err(err)
+        })?;
 
         let req = unsafe { self.shared.raw.get_image_memory_requirements(raw_image) };
 
@@ -720,10 +718,7 @@ impl super::Device {
             .fd(dmabuf_fd);
 
         let mem_type_index = self
-            .find_memory_type_index(
-                req.memory_type_bits,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )
+            .find_memory_type_index(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
             .ok_or_else(|| {
                 log::error!("No suitable memory type for DMA-BUF import");
                 crate::DeviceError::Unexpected
@@ -752,16 +747,19 @@ impl super::Device {
                 super::map_host_device_oom_err(err)
             })?;
 
-        unsafe { self.shared.raw.bind_image_memory(raw_image, memory, bind_offset) }.map_err(
-            |err| {
-                log::error!("vkBindImageMemory for DMA-BUF import failed: {err:?}");
-                unsafe {
-                    self.shared.raw.free_memory(memory, None);
-                    self.shared.raw.destroy_image(raw_image, None);
-                }
-                super::map_host_device_oom_err(err)
-            },
-        )?;
+        unsafe {
+            self.shared
+                .raw
+                .bind_image_memory(raw_image, memory, bind_offset)
+        }
+        .map_err(|err| {
+            log::error!("vkBindImageMemory for DMA-BUF import failed: {err:?}");
+            unsafe {
+                self.shared.raw.free_memory(memory, None);
+                self.shared.raw.destroy_image(raw_image, None);
+            }
+            super::map_host_device_oom_err(err)
+        })?;
 
         Ok(unsafe {
             self.texture_from_raw(
@@ -781,7 +779,7 @@ impl super::Device {
     /// Memory is allocated with `VkExportMemoryAllocateInfo` and dedicated
     /// allocation.
     ///
-    /// Use [`export_texture_memory_fd`] to retrieve the file descriptor after
+    /// Use [`Self::export_texture_memory_fd`] to retrieve the file descriptor after
     /// creation.
     ///
     /// # Safety
@@ -841,10 +839,7 @@ impl super::Device {
             vk::MemoryDedicatedAllocateInfo::default().image(raw_image);
 
         let mem_type_index = self
-            .find_memory_type_index(
-                req.memory_type_bits,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )
+            .find_memory_type_index(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
             .ok_or_else(|| {
                 log::error!("No suitable memory type for exportable texture");
                 unsafe { self.shared.raw.destroy_image(raw_image, None) };
@@ -885,7 +880,7 @@ impl super::Device {
 
     /// Export the backing memory of a texture as a POSIX file descriptor.
     ///
-    /// The texture **must** have been created with [`create_exportable_texture`].
+    /// The texture **must** have been created with [`Self::create_exportable_texture`].
     /// The returned [`ExportedTextureMemory`] contains an opaque FD (for CUDA
     /// import), the allocation size, and the row pitch from
     /// `vkGetImageSubresourceLayout`.
