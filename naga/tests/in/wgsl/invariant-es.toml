@@ -1,0 +1,6 @@
+targets = "GLSL"
+
+[glsl]
+version.Embedded = { is_webgl = false, version = 310 }
+writer_flags = ""
+zero_initialize_workgroup_memory = true

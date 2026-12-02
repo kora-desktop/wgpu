@@ -1042,17 +1042,10 @@ impl<'a, W: Write> Writer<'a, W> {
                 match built_in {
                     crate::BuiltIn::Position { invariant: true } => {
                         match (self.options.version, self.entry_point.stage) {
-                            (
-                                Version::Embedded {
-                                    version: 300,
-                                    is_webgl: true,
-                                },
-                                ShaderStage::Fragment,
-                            ) => {
-                                // `invariant gl_FragCoord` is not allowed in WebGL2 and possibly
-                                // OpenGL ES in general (waiting on confirmation).
-                                //
-                                // See https://github.com/KhronosGroup/WebGL/issues/3518
+                            (Version::Embedded { .. }, ShaderStage::Fragment) => {
+                                // GLSL ES 3.00 and later only allow outputs to be invariant, so
+                                // `invariant gl_FragCoord` fails to compile on stricter drivers
+                                // (PowerVR, WebGL2). See https://github.com/KhronosGroup/WebGL/issues/3518
                             }
                             _ => {
                                 writeln!(
