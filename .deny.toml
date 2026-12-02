@@ -34,6 +34,13 @@ ignore = [
     "RUSTSEC-2025-0081",
     "RUSTSEC-2025-0098",
     "RUSTSEC-2025-0100",
+    # `bincode` is unmaintained and has no safe upgrade https://rustsec.org/advisories/RUSTSEC-2025-0141
+    # Used via `deno` and the naga-cli and benchmark tools.
+    "RUSTSEC-2025-0141",
+    # `pin-utils` and `ttf-parser` are unmaintained, with no safe upgrade. They come in through
+    # `deno` (futures-util) and `winit` (ab_glyph).
+    "RUSTSEC-2026-0441",
+    "RUSTSEC-2026-0192",
 ]
 
 [licenses]
