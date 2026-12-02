@@ -349,6 +349,7 @@ impl super::Queue {
                         let mut dst_offset = range.start;
                         while dst_offset < range.end {
                             let size = (range.end - dst_offset).min(super::ZERO_BUFFER_SIZE as u64);
+                            log::warn!("diag: clear-copy dst {buffer:?} target {dst_target:#x} off {dst_offset} size {size}");
                             unsafe {
                                 gl.copy_buffer_sub_data(
                                     glow::COPY_READ_BUFFER,
@@ -358,9 +359,11 @@ impl super::Queue {
                                     size as i32,
                                 )
                             };
+                            log::warn!("diag: clear-copy done");
                             dst_offset += size;
                         }
                     } else {
+                        log::warn!("diag: clear-subdata dst {buffer:?} target {dst_target:#x} range {range:?}");
                         unsafe { gl.bind_buffer(dst_target, Some(buffer)) };
                         let size = (range.end - range.start).min(super::ZERO_BUFFER_SIZE as u64);
                         let zeroes = vec![0u8; size as usize];
@@ -433,6 +436,7 @@ impl super::Queue {
                         };
                     }
                     (Some(ref src), Some(ref dst)) => {
+                        log::warn!("diag: copy src {src:?} dst {dst:?} dst_target {copy_dst_target:#x} {copy:?}");
                         unsafe { gl.bind_buffer(copy_src_target, Some(*src)) };
                         unsafe { gl.bind_buffer(copy_dst_target, Some(*dst)) };
                         unsafe {
@@ -444,6 +448,7 @@ impl super::Queue {
                                 copy.size.get() as _,
                             )
                         };
+                        log::warn!("diag: copy done");
                     }
                     (Some(src), None) => {
                         let mut data = lock(dst.data.as_ref().unwrap());
@@ -461,6 +466,7 @@ impl super::Queue {
                         };
                     }
                     (None, Some(dst)) => {
+                        log::warn!("diag: upload-subdata dst {dst:?} {copy:?}");
                         let data = lock(src.data.as_ref().unwrap());
                         let src_data = &data.as_slice()
                             [copy.src_offset as usize..copy.src_offset as usize + size];

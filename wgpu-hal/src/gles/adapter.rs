@@ -320,7 +320,12 @@ impl super::Adapter {
 
         // ANGLE provides renderer strings like: "ANGLE (Apple, Apple M1 Pro, OpenGL 4.1)"
         let is_angle = renderer.contains("ANGLE");
-        let avoid_buffer_copies = Self::buffer_copies_crash(&renderer);
+        let avoid_buffer_copies = match std::env::var("WGPU_GLES_BUFFER_COPIES").as_deref() {
+            Ok("copy") => false,
+            Ok("subdata") => true,
+            _ => Self::buffer_copies_crash(&renderer),
+        };
+        log::warn!("diag: renderer {renderer:?} avoid_buffer_copies {avoid_buffer_copies}");
 
         let vertex_shader_storage_blocks = if supports_storage {
             let value =
