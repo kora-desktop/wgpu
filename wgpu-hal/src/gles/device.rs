@@ -171,6 +171,7 @@ impl super::Device {
         naga_stage: naga::ShaderStage,
         #[cfg_attr(target_arch = "wasm32", allow(unused))] label: Option<&str>,
     ) -> Result<glow::Shader, crate::PipelineError> {
+        profiling::scope!("GL compile shader");
         let target = match naga_stage {
             naga::ShaderStage::Vertex => glow::VERTEX_SHADER,
             naga::ShaderStage::Fragment => glow::FRAGMENT_SHADER,
@@ -214,6 +215,7 @@ impl super::Device {
         context: CompilationContext,
         program: glow::Program,
     ) -> Result<glow::Shader, crate::PipelineError> {
+        profiling::scope!("naga to GLSL and compile");
         use naga::back::glsl;
         let pipeline_options = glsl::PipelineOptions {
             shader_stage: naga_stage,
@@ -418,7 +420,10 @@ impl super::Device {
         for &shader in shaders_to_delete.iter() {
             unsafe { gl.attach_shader(program, shader) };
         }
-        unsafe { gl.link_program(program) };
+        {
+            profiling::scope!("GL link program");
+            unsafe { gl.link_program(program) };
+        }
 
         for shader in shaders_to_delete {
             unsafe { gl.delete_shader(shader) };
