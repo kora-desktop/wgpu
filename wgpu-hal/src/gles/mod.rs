@@ -93,6 +93,8 @@ pub use device::ImportTextureError;
 #[cfg(all(not(webgl), any(not(windows), windows_angle)))]
 mod egl;
 #[cfg(all(not(webgl), any(not(windows), windows_angle)))]
+mod es_functions;
+#[cfg(all(not(webgl), any(not(windows), windows_angle)))]
 pub use self::egl::{AdapterContext, AdapterContextLock, Instance, Surface};
 
 #[cfg(Emscripten)]
