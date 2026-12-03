@@ -1138,8 +1138,23 @@ impl crate::Instance for Instance {
         let inner = self.inner.lock();
         inner.egl.make_current();
 
+        // glow asks for every function of desktop OpenGL 4.6. On Android each name the driver lacks
+        // costs a search of every loaded library, so skip the ones an ES context can't have.
+        let is_gles = inner
+            .egl
+            .instance
+            .query_context(
+                inner.egl.display,
+                inner.egl.raw,
+                khronos_egl::CONTEXT_CLIENT_TYPE,
+            )
+            .is_ok_and(|api| api == khronos_egl::OPENGL_ES_API as khronos_egl::Int);
+
         let mut gl = unsafe {
             glow::Context::from_loader_function(|name| {
+                if is_gles && !super::es_functions::contains(name) {
+                    return ptr::null();
+                }
                 inner
                     .egl
                     .instance
