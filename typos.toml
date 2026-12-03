@@ -31,6 +31,9 @@ SEH = "SEH"
 # Content Light Level (HDR mastering metadata, e.g. MaxCLL)
 CLL = "CLL"
 
+# A GL function name (glIsEnabledi)
+Enabledi = "Enabledi"
+
 # Usernames
 Healthire = "Healthire"
 Isse = "Isse"
