@@ -526,8 +526,11 @@ impl Inner {
         display: khronos_egl::Display,
         force_gles_minor_version: wgt::Gles3MinorVersion,
     ) -> Result<Self, crate::InstanceError> {
-        let version = initialize_display(&egl, display)
-            .map_err(instance_err("failed to initialize EGL display connection"))?;
+        let version = {
+            profiling::scope!("eglInitialize");
+            initialize_display(&egl, display)
+                .map_err(instance_err("failed to initialize EGL display connection"))?
+        };
         let vendor = egl
             .query_string(Some(display), khronos_egl::VENDOR)
             .map_err(instance_err("failed to query EGL vendor"))?;
@@ -1138,8 +1141,24 @@ impl crate::Instance for Instance {
         let inner = self.inner.lock();
         inner.egl.make_current();
 
+        // glow asks for every function of desktop OpenGL 4.6. On Android each name the driver lacks
+        // costs a search of every loaded library, so skip the ones an ES context can't have.
+        let is_gles = inner
+            .egl
+            .instance
+            .query_context(
+                inner.egl.display,
+                inner.egl.raw,
+                khronos_egl::CONTEXT_CLIENT_TYPE,
+            )
+            .is_ok_and(|api| api == khronos_egl::OPENGL_ES_API as khronos_egl::Int);
+
+        profiling::scope!("load GL functions");
         let mut gl = unsafe {
             glow::Context::from_loader_function(|name| {
+                if is_gles && !super::es_functions::contains(name) {
+                    return ptr::null();
+                }
                 inner
                     .egl
                     .instance
