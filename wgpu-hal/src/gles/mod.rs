@@ -305,6 +305,8 @@ struct AdapterShared {
     shading_language_version: naga::back::glsl::Version,
     next_shader_id: AtomicU32,
     program_cache: Mutex<ProgramCache>,
+    /// Identifies the driver whose program binaries a [`PipelineCache`] holds, when it has any.
+    pipeline_cache_key: Option<[u8; 16]>,
     es: bool,
 
     /// Result of `gl.get_parameter_i32(glow::MAX_SAMPLES)`.
@@ -326,6 +328,7 @@ impl fmt::Debug for AdapterShared {
             next_shader_id,
             program_cache: _,
             es,
+            pipeline_cache_key,
             max_msaa_samples,
         } = self;
         f.debug_struct("AdapterShared")
@@ -338,6 +341,7 @@ impl fmt::Debug for AdapterShared {
             .field("next_shader_id", next_shader_id)
             .field("es", es)
             .field("max_msaa_samples", max_msaa_samples)
+            .field("pipeline_cache_key", pipeline_cache_key)
             .finish_non_exhaustive()
     }
 }
@@ -812,10 +816,116 @@ pub struct AccelerationStructure;
 
 impl crate::DynAccelerationStructure for AccelerationStructure {}
 
+/// Linked program binaries, keyed by the GLSL they were linked from.
+///
+/// Loading a binary skips the driver's compile and link, the slowest part of a pipeline on phones.
+#[derive(Debug, Default)]
+pub struct PipelineCache {
+    programs: Mutex<FastHashMap<String, CachedProgram>>,
+}
+
 #[derive(Debug)]
-pub struct PipelineCache;
+struct CachedProgram {
+    format: u32,
+    binary: Vec<u8>,
+    /// Loaded or linked since the cache was created; only these are written back.
+    used: bool,
+}
 
 impl crate::DynPipelineCache for PipelineCache {}
+
+impl PipelineCache {
+    /// Reads the programs `to_data` wrote, up to the first entry that does not parse.
+    fn from_data(mut data: &[u8]) -> Self {
+        fn take<'a>(data: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+            let (head, tail) = data.split_at_checked(len)?;
+            *data = tail;
+            Some(head)
+        }
+        fn take_u32(data: &mut &[u8]) -> Option<u32> {
+            Some(u32::from_le_bytes(take(data, 4)?.try_into().ok()?))
+        }
+
+        let mut programs = FastHashMap::default();
+        while !data.is_empty() {
+            let Some((key, format, binary)) = (|| {
+                let key_len = take_u32(&mut data)? as usize;
+                let key = core::str::from_utf8(take(&mut data, key_len)?).ok()?;
+                let format = take_u32(&mut data)?;
+                let binary_len = take_u32(&mut data)? as usize;
+                Some((key, format, take(&mut data, binary_len)?))
+            })() else {
+                log::warn!("Ignoring the rest of a truncated GL pipeline cache");
+                break;
+            };
+            programs.insert(
+                String::from(key),
+                CachedProgram {
+                    format,
+                    binary: binary.to_vec(),
+                    used: false,
+                },
+            );
+        }
+
+        Self {
+            programs: Mutex::new(programs),
+        }
+    }
+
+    /// Writes the programs used since the cache was created, so stale ones age out.
+    fn to_data(&self) -> Vec<u8> {
+        let mut data = Vec::new();
+        for (key, program) in self.programs.lock().iter().filter(|(_, p)| p.used) {
+            data.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            data.extend_from_slice(key.as_bytes());
+            data.extend_from_slice(&program.format.to_le_bytes());
+            data.extend_from_slice(&(program.binary.len() as u32).to_le_bytes());
+            data.extend_from_slice(&program.binary);
+        }
+        data
+    }
+
+    /// Loads the binary linked from `key` into `program`, if the driver still accepts it.
+    unsafe fn load(&self, gl: &glow::Context, program: glow::Program, key: &str) -> bool {
+        let mut programs = self.programs.lock();
+        let Some(cached) = programs.get_mut(key) else {
+            return false;
+        };
+        let binary = glow::ProgramBinary {
+            buffer: core::mem::take(&mut cached.binary),
+            format: cached.format,
+        };
+        unsafe { gl.program_binary(program, &binary) };
+        if unsafe { gl.get_program_link_status(program) } {
+            cached.binary = binary.buffer;
+            cached.used = true;
+            true
+        } else {
+            // A driver may reject its own binary, after an update for one; the program is linked
+            // from source instead and stored again.
+            log::debug!("The driver rejected a cached GL program binary");
+            programs.remove(key);
+            false
+        }
+    }
+
+    /// Stores the binary of a freshly linked `program`.
+    unsafe fn store(&self, gl: &glow::Context, program: glow::Program, key: String) {
+        if let Some(binary) = unsafe { gl.get_program_binary(program) } {
+            if !binary.buffer.is_empty() {
+                self.programs.lock().insert(
+                    key,
+                    CachedProgram {
+                        format: binary.format,
+                        binary: binary.buffer,
+                        used: true,
+                    },
+                );
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct StencilOps {
@@ -1163,5 +1273,37 @@ fn gl_debug_message_callback(source: u32, gltype: u32, id: u32, severity: u32, m
 
         // Set canary and continue
         crate::VALIDATION_CANARY.add(message.to_string());
+    }
+}
+
+#[cfg(test)]
+mod pipeline_cache_tests {
+    use super::{CachedProgram, PipelineCache};
+
+    #[test]
+    fn used_programs_survive_a_round_trip_and_truncation_is_ignored() {
+        let cache = PipelineCache::default();
+        for (key, used) in [("used", true), ("stale", false)] {
+            cache.programs.lock().insert(
+                key.into(),
+                CachedProgram {
+                    format: 7,
+                    binary: vec![1, 2, 3],
+                    used,
+                },
+            );
+        }
+
+        let data = cache.to_data();
+        let read = PipelineCache::from_data(&data);
+        let programs = read.programs.lock();
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs["used"].format, 7);
+        assert_eq!(programs["used"].binary, [1, 2, 3]);
+
+        assert!(PipelineCache::from_data(&data[..data.len() - 1])
+            .programs
+            .lock()
+            .is_empty());
     }
 }

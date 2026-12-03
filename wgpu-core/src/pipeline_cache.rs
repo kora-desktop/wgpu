@@ -233,6 +233,14 @@ fn adapter_key(adapter: &AdapterInfo) -> Result<[u8; 15], PipelineCacheValidatio
             ];
             Ok(adapter)
         }
+        // The driver's version is in the validation key.
+        wgt::Backend::Gl => {
+            let v: [u8; 4] = adapter.vendor.to_be_bytes();
+            let d: [u8; 4] = adapter.device.to_be_bytes();
+            Ok([
+                255, 255, 254, v[0], v[1], v[2], v[3], d[0], d[1], d[2], d[3], 255, 255, 255, 255,
+            ])
+        }
         _ => Err(PipelineCacheValidationError::Unsupported),
     }
 }

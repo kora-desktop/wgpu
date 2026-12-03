@@ -109,6 +109,23 @@ impl super::Adapter {
         }
     }
 
+    /// Hashes the driver's identity, so program binaries from another driver are not loaded.
+    fn pipeline_cache_key(parts: &[&str]) -> [u8; 16] {
+        // FNV-1a with two offset bases, so no hashing crate is needed.
+        let mut hashes = [0xcbf2_9ce4_8422_2325_u64, 0x6c62_272e_07bb_0142];
+        for hash in &mut hashes {
+            for part in parts {
+                for &byte in part.as_bytes().iter().chain(&[0]) {
+                    *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        let mut key = [0; 16];
+        key[..8].copy_from_slice(&hashes[0].to_le_bytes());
+        key[8..].copy_from_slice(&hashes[1].to_le_bytes());
+        key
+    }
+
     fn make_info(vendor_orig: String, renderer_orig: String, version: String) -> wgt::AdapterInfo {
         let vendor = vendor_orig.to_lowercase();
         let renderer = renderer_orig.to_lowercase();
@@ -767,6 +784,14 @@ impl super::Adapter {
                 | wgt::Features::MEMORY_DECORATION_VOLATILE;
         }
 
+        // Program binaries are core in ES 3.0 and GL 4.1, but a driver may offer no format.
+        let program_binaries = cfg!(native)
+            && (es_ver.is_some_and(|v| v >= (3, 0)) || full_ver.is_some_and(|v| v >= (4, 1)))
+            && unsafe { gl.get_parameter_i32(glow::NUM_PROGRAM_BINARY_FORMATS) } > 0;
+        features.set(wgt::Features::PIPELINE_CACHE, program_binaries);
+        let pipeline_cache_key =
+            program_binaries.then(|| Self::pipeline_cache_key(&[&vendor, &renderer, &version]));
+
         let max_texture_size = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) } as u32;
         let max_texture_3d_size = unsafe { gl.get_parameter_i32(glow::MAX_3D_TEXTURE_SIZE) } as u32;
 
@@ -1012,6 +1037,7 @@ impl super::Adapter {
                     shading_language_version,
                     next_shader_id: Default::default(),
                     program_cache: Default::default(),
+                    pipeline_cache_key,
                     es: es_ver.is_some(),
                     max_msaa_samples: max_samples,
                 }),
