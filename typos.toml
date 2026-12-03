@@ -23,6 +23,9 @@ metalness = "metalness"
 # A DXC command line argument
 Fo = "Fo"
 
+# A GL function name (glIsEnabledi)
+Enabledi = "Enabledi"
+
 # Usernames
 Healthire = "Healthire"
 REASY = "REASY"
