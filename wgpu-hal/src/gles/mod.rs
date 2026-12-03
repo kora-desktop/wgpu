@@ -82,10 +82,10 @@ we don't bother with that combination.
 ///cbindgen:ignore
 #[cfg(not(any(windows, webgl)))]
 mod egl;
-#[cfg(not(any(windows, webgl)))]
-mod es_functions;
 #[cfg(Emscripten)]
 mod emscripten;
+#[cfg(not(any(windows, webgl)))]
+mod es_functions;
 #[cfg(webgl)]
 mod web;
 #[cfg(windows)]
