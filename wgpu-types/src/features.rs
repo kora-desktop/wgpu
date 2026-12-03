@@ -1067,6 +1067,7 @@ bitflags_array! {
         ///
         /// Supported platforms:
         /// - Vulkan
+        /// - OpenGL ES 3.0+ and OpenGL 4.1+ (program binaries)
         ///
         /// Unimplemented Platforms:
         /// - DX12
