@@ -1941,7 +1941,24 @@ impl crate::Queue for super::Queue {
             }
 
             for command in cmd_buf.commands.iter() {
-                unsafe { self.process(gl, command, &cmd_buf.data_bytes, &cmd_buf.queries) };
+                // Lab: one trace section per kind of GL command.
+                macro_rules! run {
+                    ($name:literal) => {{
+                        profiling::scope!($name);
+                        unsafe { self.process(gl, command, &cmd_buf.data_bytes, &cmd_buf.queries) };
+                    }};
+                }
+                match *command {
+                    C::Draw { .. } | C::DrawIndexed { .. } | C::DrawIndirect { .. } | C::DrawIndexedIndirect { .. } => run!("gl draw"),
+                    C::CopyBufferToTexture { .. } => run!("gl copy buffer to texture"),
+                    C::CopyTextureToTexture { .. } => run!("gl copy to texture"),
+                    C::CopyBufferToBuffer { .. } | C::ClearBuffer { .. } => run!("gl buffer copy/clear"),
+                    C::ClearColorF { .. } | C::ClearColorU(..) | C::ClearColorI(..) | C::ClearDepth(..) | C::ClearStencil(..) | C::ClearDepthAndStencil(..) => run!("gl clear"),
+                    C::SetProgram(..) => run!("gl set program"),
+                    C::BindAttachment { .. } | C::ResetFramebuffer { .. } | C::SetDrawColorBuffers(..) | C::InvalidateAttachments(..) | C::ResolveAttachment { .. } => run!("gl framebuffer"),
+                    C::BindTexture { .. } | C::BindSampler(..) | C::BindImage { .. } | C::BindBuffer { .. } => run!("gl bind"),
+                    _ => run!("gl other"),
+                }
             }
 
             if cmd_buf.label.is_some()
@@ -1960,7 +1977,10 @@ impl crate::Queue for super::Queue {
         // This is extremely important. If we don't flush, the above fences may never
         // be signaled, particularly in headless contexts. Headed contexts will
         // often flush every so often, but headless contexts may not.
-        unsafe { gl.flush() };
+        {
+            profiling::scope!("gl flush");
+            unsafe { gl.flush() };
+        }
 
         Ok(())
     }

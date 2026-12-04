@@ -298,6 +298,7 @@ pub(crate) fn clear_texture<T: TextureTrackerSetSingle>(
     snatch_guard: &SnatchGuard<'_>,
     instance_flags: wgt::InstanceFlags,
 ) -> Result<(), ClearError> {
+    profiling::scope!("zero-init texture");
     let dst_raw = dst_texture.try_raw(snatch_guard)?;
 
     // Issue the right barrier.
