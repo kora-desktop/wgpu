@@ -203,21 +203,40 @@ impl super::Device {
                     &source
                 );
 
-                let options = metal::CompileOptions::new();
-                options.set_language_version(self.shared.private_caps.msl_version);
+                let preserve_invariance = self.shared.private_caps.supports_preserve_invariance;
+                let key =
+                    super::precompiled::source_key(&source, options.lang_version, preserve_invariance);
+                super::precompiled::dump(key, &source, options.lang_version, preserve_invariance);
 
-                if self.shared.private_caps.supports_preserve_invariance {
-                    options.set_preserve_invariance(true);
-                }
+                let precompiled = super::precompiled::find(key).and_then(|metallib| {
+                    self.shared
+                        .device
+                        .new_library_with_data(metallib)
+                        .inspect_err(|err| {
+                            log::warn!("Loading the precompiled library {key:016x}: {err}");
+                        })
+                        .ok()
+                });
 
-                let library = self
-                    .shared
-                    .device
-                    .new_library_with_source(source.as_ref(), &options)
-                    .map_err(|err| {
-                        log::debug!("Naga generated shader:\n{source}");
-                        crate::PipelineError::Linkage(stage_bit, format!("Metal: {err}"))
-                    })?;
+                let library = match precompiled {
+                    Some(library) => library,
+                    None => {
+                        let options = metal::CompileOptions::new();
+                        options.set_language_version(self.shared.private_caps.msl_version);
+
+                        if preserve_invariance {
+                            options.set_preserve_invariance(true);
+                        }
+
+                        self.shared
+                            .device
+                            .new_library_with_source(source.as_ref(), &options)
+                            .map_err(|err| {
+                                log::debug!("Naga generated shader:\n{source}");
+                                crate::PipelineError::Linkage(stage_bit, format!("Metal: {err}"))
+                            })?
+                    }
+                };
 
                 let ep_index = module
                     .entry_points

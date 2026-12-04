@@ -23,6 +23,7 @@ mod command;
 mod conv;
 mod device;
 mod layer_observer;
+pub mod precompiled;
 mod surface;
 mod time;
 
