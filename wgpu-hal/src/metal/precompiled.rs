@@ -9,12 +9,10 @@
 //! compile each `<key>.metal` with the flags in `<key>.flags`, for example
 //! `xcrun -sdk iphoneos metal $(cat <key>.flags) <key>.metal -o <key>.metallib`.
 
+use alloc::{format, string::String, vec::Vec};
 use std::{
-    format,
     path::PathBuf,
-    string::String,
     sync::{PoisonError, RwLock},
-    vec::Vec,
 };
 
 /// A library compiled ahead of time.
@@ -71,11 +69,7 @@ pub(super) fn find(key: u64) -> Option<&'static [u8]> {
 
 /// Writes `source` for [`dump_sources_to`], when a directory is set.
 pub(super) fn dump(key: u64, source: &str, language_version: (u8, u8), preserve_invariance: bool) {
-    let Some(directory) = DUMP
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-    else {
+    let Some(directory) = DUMP.read().unwrap_or_else(PoisonError::into_inner).clone() else {
         return;
     };
     let mut flags = String::new();
