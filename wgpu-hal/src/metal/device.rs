@@ -188,6 +188,7 @@ impl super::Device {
                     vertex_buffer_mappings: vertex_buffer_mappings.to_vec(),
                 };
 
+                let lab_t = lab_now();
                 let (source, info) = naga::back::msl::write_string(
                     &module,
                     &module_info,
@@ -196,6 +197,7 @@ impl super::Device {
                 )
                 .map_err(|e| crate::PipelineError::Linkage(stage_bit, format!("MSL: {e:?}")))?;
 
+                lab_mark("naga msl", lab_t, stage.entry_point);
                 log::debug!(
                     "Naga generated shader for entry point '{}' and stage {:?}\n{}",
                     stage.entry_point,
@@ -210,6 +212,7 @@ impl super::Device {
                     options.set_preserve_invariance(true);
                 }
 
+                let lab_t = lab_now();
                 let library = self
                     .shared
                     .device
@@ -219,6 +222,7 @@ impl super::Device {
                         crate::PipelineError::Linkage(stage_bit, format!("Metal: {err}"))
                     })?;
 
+                lab_mark("mtl library", lab_t, stage.entry_point);
                 let ep_index = module
                     .entry_points
                     .iter()
@@ -1471,6 +1475,7 @@ impl crate::Device for super::Device {
             }
 
             // Create the pipeline from descriptor
+            let lab_t = lab_now();
             let raw = match descriptor {
                 MetalGenericRenderPipelineDescriptor::Standard(d) => {
                     self.shared.device.new_render_pipeline_state(&d)
@@ -1486,6 +1491,7 @@ impl crate::Device for super::Device {
                 )
             })?;
 
+            lab_mark("mtl pipeline state", lab_t, desc.label.unwrap_or("?"));
             self.counters.render_pipelines.add(1);
 
             Ok(super::RenderPipeline {
@@ -1798,5 +1804,20 @@ impl crate::Device for super::Device {
         // TODO: see https://github.com/gfx-rs/wgpu/issues/7460
 
         Ok(())
+    }
+}
+
+fn lab_now() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0)
+}
+
+/// Lab only: a line in $TMPDIR/iced-trace.txt, as iced's lab trace writes.
+fn lab_mark(what: &str, start: u128, name: &str) {
+    use std::io::Write;
+    let now = lab_now();
+    let dir = std::env::var_os("TMPDIR").unwrap_or_default();
+    let thread = std::thread::current().name().unwrap_or("?").replace(' ', "_");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::path::PathBuf::from(dir).join("iced-trace.txt")) {
+        let _ = writeln!(f, "{now} {thread} wgpu {what} [{name}] {start} {}", now - start);
     }
 }
