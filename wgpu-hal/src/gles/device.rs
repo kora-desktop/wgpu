@@ -304,7 +304,28 @@ impl super::Device {
         Ok(output)
     }
 
+    /// Builds a pipeline's program on a context sharing objects with the adapter's, so frames
+    /// go on while it compiles, or on the adapter's where there is none.
     unsafe fn create_pipeline<'a>(
+        &self,
+        shaders: ArrayVec<ShaderStage<'a>, { crate::MAX_CONCURRENT_SHADER_STAGES }>,
+        layout: &super::PipelineLayout,
+        label: Option<&str>,
+        multiview_mask: Option<NonZeroU32>,
+        cache: Option<&super::PipelineCache>,
+    ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
+        #[cfg(not(any(windows, webgl)))]
+        if let Some(gl) = self.shared.context.lock_compile() {
+            profiling::scope!("GL build on compile context");
+            return unsafe {
+                self.create_pipeline_on(&gl, shaders, layout, label, multiview_mask, cache)
+            };
+        }
+        let gl = &self.shared.context.lock();
+        unsafe { self.create_pipeline_on(gl, shaders, layout, label, multiview_mask, cache) }
+    }
+
+    unsafe fn create_pipeline_on<'a>(
         &self,
         gl: &glow::Context,
         shaders: ArrayVec<ShaderStage<'a>, { crate::MAX_CONCURRENT_SHADER_STAGES }>,
@@ -326,34 +347,55 @@ impl super::Device {
                 zero_initialize_workgroup_memory: stage.zero_initialize_workgroup_memory,
             });
         }
-        let mut guard = self
-            .shared
-            .program_cache
-            .try_lock()
-            .expect("Couldn't acquire program_cache lock");
-        // This guard ensures that we can't accidentally destroy a program whilst we're about to reuse it
-        // The only place that destroys a pipeline is also locking on `program_cache`
-        let program = guard
-            .entry(super::ProgramCacheKey {
-                stages: program_stages,
-                group_to_binding_to_slot: group_to_binding_to_slot.into_boxed_slice(),
-            })
-            .or_insert_with(|| unsafe {
-                Self::create_program(
-                    gl,
-                    shaders,
-                    layout,
-                    label,
-                    multiview_mask,
-                    self.shared.shading_language_version,
-                    self.shared.private_caps,
-                    cache,
-                )
-            })
-            .to_owned()?;
-        drop(guard);
+        let key = super::ProgramCacheKey {
+            stages: program_stages,
+            group_to_binding_to_slot: group_to_binding_to_slot.into_boxed_slice(),
+        };
+        // A program is only taken from the cache under its lock, where a destroy checks it is
+        // unused before deleting it.
+        if let Some(program) = self.shared.program_cache.lock().get(&key) {
+            return program.clone();
+        }
 
-        Ok(program)
+        // Other threads may build pipelines while this one compiles.
+        let program = unsafe {
+            Self::create_program(
+                gl,
+                shaders,
+                layout,
+                label,
+                multiview_mask,
+                self.shared.shading_language_version,
+                self.shared.private_caps,
+                cache,
+            )
+        };
+
+        match self.shared.program_cache.lock().entry(key) {
+            hashbrown::hash_map::Entry::Occupied(built) => {
+                // Another thread built the same program meanwhile.
+                if let Ok(ref program) = program {
+                    unsafe { gl.delete_program(program.program) };
+                }
+                built.get().clone()
+            }
+            hashbrown::hash_map::Entry::Vacant(entry) => entry.insert(program).clone(),
+        }
+    }
+
+    /// Deletes a pipeline's program once no other pipeline uses it.
+    unsafe fn release_program(&self, inner: Arc<super::PipelineInner>) {
+        let gl = &self.shared.context.lock();
+        let mut program_cache = self.shared.program_cache.lock();
+        // The pipeline and `program_cache` hold the last references when no other pipeline
+        // does; a new one is only taken under `program_cache`'s lock, held here.
+        if Arc::strong_count(&inner) == 2 {
+            program_cache.retain(|_, v| match *v {
+                Ok(ref p) => p.program != inner.program,
+                Err(_) => false,
+            });
+            unsafe { gl.delete_program(inner.program) };
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1413,7 +1455,6 @@ impl crate::Device for super::Device {
             } => (vertex_stage, vertex_buffers),
             crate::VertexProcessor::Mesh { .. } => unreachable!(),
         };
-        let gl = &self.shared.context.lock();
         let mut shaders = ArrayVec::new();
         shaders.push((naga::ShaderStage::Vertex, vertex_stage));
         if let Some(ref fs) = desc.fragment_stage {
@@ -1421,7 +1462,6 @@ impl crate::Device for super::Device {
         }
         let inner = unsafe {
             self.create_pipeline(
-                gl,
                 shaders,
                 desc.layout,
                 desc.label,
@@ -1490,19 +1530,7 @@ impl crate::Device for super::Device {
     }
 
     unsafe fn destroy_render_pipeline(&self, pipeline: super::RenderPipeline) {
-        // If the pipeline only has 2 strong references remaining, they're `pipeline` and `program_cache`
-        // This is safe to assume as long as:
-        // - `RenderPipeline` can't be cloned
-        // - The only place that we can get a new reference is during `program_cache.lock()`
-        if Arc::strong_count(&pipeline.inner) == 2 {
-            let gl = &self.shared.context.lock();
-            let mut program_cache = self.shared.program_cache.lock();
-            program_cache.retain(|_, v| match *v {
-                Ok(ref p) => p.program != pipeline.inner.program,
-                Err(_) => false,
-            });
-            unsafe { gl.delete_program(pipeline.inner.program) };
-        }
+        unsafe { self.release_program(pipeline.inner) };
 
         self.counters.render_pipelines.sub(1);
     }
@@ -1515,12 +1543,10 @@ impl crate::Device for super::Device {
             super::PipelineCache,
         >,
     ) -> Result<super::ComputePipeline, crate::PipelineError> {
-        let gl = &self.shared.context.lock();
         let mut shaders = ArrayVec::new();
         shaders.push((naga::ShaderStage::Compute, &desc.stage));
-        let inner = unsafe {
-            self.create_pipeline(gl, shaders, desc.layout, desc.label, None, desc.cache)
-        }?;
+        let inner =
+            unsafe { self.create_pipeline(shaders, desc.layout, desc.label, None, desc.cache) }?;
 
         self.counters.compute_pipelines.add(1);
 
@@ -1528,19 +1554,7 @@ impl crate::Device for super::Device {
     }
 
     unsafe fn destroy_compute_pipeline(&self, pipeline: super::ComputePipeline) {
-        // If the pipeline only has 2 strong references remaining, they're `pipeline` and `program_cache``
-        // This is safe to assume as long as:
-        // - `ComputePipeline` can't be cloned
-        // - The only place that we can get a new reference is during `program_cache.lock()`
-        if Arc::strong_count(&pipeline.inner) == 2 {
-            let gl = &self.shared.context.lock();
-            let mut program_cache = self.shared.program_cache.lock();
-            program_cache.retain(|_, v| match *v {
-                Ok(ref p) => p.program != pipeline.inner.program,
-                Err(_) => false,
-            });
-            unsafe { gl.delete_program(pipeline.inner.program) };
-        }
+        unsafe { self.release_program(pipeline.inner) };
 
         self.counters.compute_pipelines.sub(1);
     }
