@@ -204,8 +204,11 @@ impl super::Device {
                 );
 
                 let preserve_invariance = self.shared.private_caps.supports_preserve_invariance;
-                let key =
-                    super::precompiled::source_key(&source, options.lang_version, preserve_invariance);
+                let key = super::precompiled::source_key(
+                    &source,
+                    options.lang_version,
+                    preserve_invariance,
+                );
                 super::precompiled::dump(key, &source, options.lang_version, preserve_invariance);
 
                 let precompiled = super::precompiled::find(key).and_then(|metallib| {
