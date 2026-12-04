@@ -888,24 +888,26 @@ impl PipelineCache {
 
     /// Loads the binary linked from `key` into `program`, if the driver still accepts it.
     unsafe fn load(&self, gl: &glow::Context, program: glow::Program, key: &str) -> bool {
-        let mut programs = self.programs.lock();
-        let Some(cached) = programs.get_mut(key) else {
-            return false;
-        };
-        let binary = glow::ProgramBinary {
-            buffer: core::mem::take(&mut cached.binary),
-            format: cached.format,
+        // Not held while the driver loads, so builds on other threads go on.
+        let binary = {
+            let mut programs = self.programs.lock();
+            let Some(cached) = programs.get_mut(key) else {
+                return false;
+            };
+            cached.used = true;
+            glow::ProgramBinary {
+                buffer: cached.binary.clone(),
+                format: cached.format,
+            }
         };
         unsafe { gl.program_binary(program, &binary) };
         if unsafe { gl.get_program_link_status(program) } {
-            cached.binary = binary.buffer;
-            cached.used = true;
             true
         } else {
             // A driver may reject its own binary, after an update for one; the program is linked
             // from source instead and stored again.
             log::debug!("The driver rejected a cached GL program binary");
-            programs.remove(key);
+            self.programs.lock().remove(key);
             false
         }
     }

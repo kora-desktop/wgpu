@@ -212,6 +212,7 @@ impl EglContext {
 pub struct AdapterContext {
     glow: Mutex<ManuallyDrop<glow::Context>>,
     egl: Option<EglContext>,
+    compile: Option<CompileContexts>,
 }
 
 unsafe impl Sync for AdapterContext {}
@@ -347,6 +348,240 @@ impl AdapterContext {
 
         AdapterContextLock { glow, egl }
     }
+
+    /// Makes current on this thread a context that shares objects with this one, for compiling
+    /// pipelines without holding [`lock`](Self::lock), so a compile never stalls a frame.
+    ///
+    /// Returns [`None`] where no such context can be made; use [`lock`](Self::lock) then.
+    /// Dropping the guard waits for the context's work, so what it linked is complete before
+    /// another context uses it.
+    pub(super) fn lock_compile(&self) -> Option<CompileContextLock<'_>> {
+        let contexts = self.compile.as_ref()?;
+        let context = contexts.acquire()?;
+        Some(CompileContextLock {
+            contexts,
+            context: Some(context),
+        })
+    }
+}
+
+/// The most contexts compiling at once; each thread building a pipeline holds one.
+const MAX_COMPILE_CONTEXTS: usize = 4;
+
+/// Contexts sharing objects with an [`AdapterContext`], made when a pipeline build needs one.
+struct CompileContexts {
+    instance: Arc<EglInstance>,
+    display: khronos_egl::Display,
+    share: khronos_egl::Context,
+    config: khronos_egl::Config,
+    api: khronos_egl::Enum,
+    attributes: Vec<khronos_egl::Int>,
+    surfaceless: bool,
+    /// GL functions by name, as the adapter's context loaded them: EGL gives every context of a
+    /// display the same pointers, and looking each up again costs milliseconds on Android.
+    functions: HashMap<String, usize>,
+    pool: std::sync::Mutex<CompilePool>,
+    freed: std::sync::Condvar,
+}
+
+impl core::fmt::Debug for CompileContexts {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CompileContexts").finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct CompilePool {
+    idle: Vec<CompileContext>,
+    count: usize,
+    /// Set when the driver refused a context, so later builds use the adapter's at once.
+    failed: bool,
+}
+
+struct CompileContext {
+    raw: khronos_egl::Context,
+    pbuffer: Option<khronos_egl::Surface>,
+    glow: ManuallyDrop<glow::Context>,
+}
+
+impl CompileContexts {
+    fn lock_pool(&self) -> std::sync::MutexGuard<'_, CompilePool> {
+        self.pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Takes an idle context, or makes one, current on this thread.
+    fn acquire(&self) -> Option<CompileContext> {
+        let mut pool = self.lock_pool();
+        loop {
+            if pool.failed {
+                return None;
+            }
+            if let Some(context) = pool.idle.pop() {
+                drop(pool);
+                if let Err(error) = self.make_current(Some(&context)) {
+                    log::warn!("Making a GL compile context current failed: {error:?}");
+                    let mut pool = self.lock_pool();
+                    pool.failed = true;
+                    pool.idle.push(context);
+                    self.freed.notify_all();
+                    return None;
+                }
+                return Some(context);
+            }
+            if pool.count < MAX_COMPILE_CONTEXTS {
+                pool.count += 1;
+                break;
+            }
+            pool = self
+                .freed
+                .wait(pool)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        drop(pool);
+
+        match self.create() {
+            Ok(context) => Some(context),
+            Err(error) => {
+                log::warn!("No shared GL context for compiling pipelines: {error:?}");
+                let mut pool = self.lock_pool();
+                pool.count -= 1;
+                pool.failed = true;
+                self.freed.notify_all();
+                None
+            }
+        }
+    }
+
+    fn create(&self) -> Result<CompileContext, khronos_egl::Error> {
+        profiling::scope!("create GL compile context");
+        self.instance.bind_api(self.api)?;
+        let raw = self.instance.create_context(
+            self.display,
+            self.config,
+            Some(self.share),
+            &self.attributes,
+        )?;
+        let pbuffer = if self.surfaceless {
+            None
+        } else {
+            let attributes = [
+                khronos_egl::WIDTH,
+                1,
+                khronos_egl::HEIGHT,
+                1,
+                khronos_egl::NONE,
+            ];
+            match self
+                .instance
+                .create_pbuffer_surface(self.display, self.config, &attributes)
+            {
+                Ok(surface) => Some(surface),
+                Err(error) => {
+                    let _ = self.instance.destroy_context(self.display, raw);
+                    return Err(error);
+                }
+            }
+        };
+        if let Err(error) = self
+            .instance
+            .make_current(self.display, pbuffer, pbuffer, Some(raw))
+        {
+            if let Some(surface) = pbuffer {
+                let _ = self.instance.destroy_surface(self.display, surface);
+            }
+            let _ = self.instance.destroy_context(self.display, raw);
+            return Err(error);
+        }
+        let glow = unsafe {
+            glow::Context::from_loader_function(|name| {
+                self.functions
+                    .get(name)
+                    .map_or(ptr::null(), |&function| function as *const _)
+            })
+        };
+        Ok(CompileContext {
+            raw,
+            pbuffer,
+            glow: ManuallyDrop::new(glow),
+        })
+    }
+
+    fn make_current(&self, context: Option<&CompileContext>) -> Result<(), khronos_egl::Error> {
+        // The thread's bound API picks the context that a release lets go of.
+        self.instance.bind_api(self.api)?;
+        match context {
+            Some(context) => self.instance.make_current(
+                self.display,
+                context.pbuffer,
+                context.pbuffer,
+                Some(context.raw),
+            ),
+            None => self.instance.make_current(self.display, None, None, None),
+        }
+    }
+
+    fn release(&self, context: CompileContext) {
+        if let Err(error) = self.make_current(None) {
+            log::error!("Failed to release a GL compile context: {error:?}");
+        }
+        self.lock_pool().idle.push(context);
+        self.freed.notify_one();
+    }
+}
+
+impl Drop for CompileContexts {
+    fn drop(&mut self) {
+        let idle = core::mem::take(
+            &mut self
+                .pool
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .idle,
+        );
+        for mut context in idle {
+            // glow must drop with its context current.
+            if self.make_current(Some(&context)).is_ok() {
+                unsafe { ManuallyDrop::drop(&mut context.glow) };
+                let _ = self.make_current(None);
+            }
+            if let Some(surface) = context.pbuffer {
+                let _ = self.instance.destroy_surface(self.display, surface);
+            }
+            if let Err(error) = self.instance.destroy_context(self.display, context.raw) {
+                log::warn!("Error in destroy_context: {error:?}");
+            }
+        }
+    }
+}
+
+/// A guard holding a [`CompileContexts`] context current on this thread.
+pub(super) struct CompileContextLock<'a> {
+    contexts: &'a CompileContexts,
+    context: Option<CompileContext>,
+}
+
+impl core::ops::Deref for CompileContextLock<'_> {
+    type Target = glow::Context;
+
+    fn deref(&self) -> &Self::Target {
+        &self.context.as_ref().unwrap().glow
+    }
+}
+
+impl Drop for CompileContextLock<'_> {
+    fn drop(&mut self) {
+        if let Some(context) = self.context.take() {
+            // Another context may use a program only once its link completed here, and one still
+            // bound here would outlive its deletion.
+            unsafe {
+                context.glow.use_program(None);
+                context.glow.finish();
+            }
+            self.contexts.release(context);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -357,6 +592,10 @@ struct Inner {
     version: (i32, i32),
     supports_native_window: bool,
     config: khronos_egl::Config,
+    /// The client API and attributes `egl` was created with, which a context sharing its
+    /// objects must repeat.
+    api: khronos_egl::Enum,
+    context_attributes: Vec<khronos_egl::Int>,
     /// Method by which the framebuffer should support srgb
     srgb_kind: SrgbFrameBufferKind,
     swap_buffers_with_damage: Option<EglSwapBuffersWithDamageFun>,
@@ -543,7 +782,7 @@ impl Inner {
         gl_context_attributes.extend(&context_attributes);
         gles_context_attributes.extend(&context_attributes);
 
-        let context = {
+        let (context, api, attributes) = {
             #[derive(Copy, Clone)]
             enum Robustness {
                 Core,
@@ -597,7 +836,7 @@ impl Inner {
                                     log::debug!("\tEGL context: -robust access");
                                 }
                             }
-                            return Ok(context);
+                            return Ok((context, api, context_attributes));
                         }
 
                         // Robust access context creation can fail with different error codes
@@ -680,6 +919,8 @@ impl Inner {
             version,
             supports_native_window,
             config,
+            api,
+            context_attributes: attributes,
             srgb_kind,
             swap_buffers_with_damage,
         })
@@ -1061,16 +1302,21 @@ impl crate::Instance for Instance {
             .is_ok_and(|api| api == khronos_egl::OPENGL_ES_API as khronos_egl::Int);
 
         profiling::scope!("load GL functions");
+        let mut functions = HashMap::new();
         let mut gl = unsafe {
             glow::Context::from_loader_function(|name| {
                 if is_gles && !super::es_functions::contains(name) {
                     return ptr::null();
                 }
-                inner
+                let function = inner
                     .egl
                     .instance
                     .get_proc_address(name)
-                    .map_or(ptr::null(), |p| p as *const _)
+                    .map_or(ptr::null(), |p| p as *const ffi::c_void);
+                if !function.is_null() {
+                    functions.insert(String::from(name), function as usize);
+                }
+                function
             })
         };
 
@@ -1098,12 +1344,27 @@ impl crate::Instance for Instance {
         let gl = ManuallyDrop::new(gl);
         inner.egl.unmake_current();
 
+        // Emscripten's EGL shares no objects between contexts.
+        let compile = (!cfg!(Emscripten)).then(|| CompileContexts {
+            instance: Arc::clone(&inner.egl.instance),
+            display: inner.egl.display,
+            share: inner.egl.raw,
+            config: inner.config,
+            api: inner.api,
+            attributes: inner.context_attributes.clone(),
+            surfaceless: inner.egl.pbuffer.is_none(),
+            functions,
+            pool: std::sync::Mutex::default(),
+            freed: std::sync::Condvar::new(),
+        });
+
         unsafe {
             super::Adapter::expose(
                 AdapterContext {
                     glow: Mutex::new(gl),
                     // ERROR: Copying owned reference handles here, be careful to not drop them!
                     egl: Some(inner.egl.clone()),
+                    compile,
                 },
                 self.options.clone(),
             )
@@ -1133,6 +1394,7 @@ impl super::Adapter {
                 AdapterContext {
                     glow: Mutex::new(ManuallyDrop::new(context)),
                     egl: None,
+                    compile: None,
                 },
                 options,
             )
