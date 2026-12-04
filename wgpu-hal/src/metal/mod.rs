@@ -27,6 +27,7 @@ mod device;
 mod icb;
 mod icb_probe;
 mod library_from_metallib;
+pub mod precompiled;
 mod surface;
 mod time;
 

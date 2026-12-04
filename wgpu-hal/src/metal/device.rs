@@ -291,16 +291,50 @@ impl super::Device {
                     ep = stage.entry_point,
                 );
 
-                let library = compile_msl_library(
-                    &self.shared.device,
-                    self.shared.private_caps.msl_version,
-                    self.shared.use_debug_printf.load(atomic::Ordering::Relaxed),
+                // Matches the options `compile_msl_library` sets. Shader logging is only
+                // compiled from source, so a precompiled library never stands in for it.
+                let preserve_invariance =
+                    available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0);
+                let enable_logging = self.shared.use_debug_printf.load(atomic::Ordering::Relaxed);
+                let key = super::precompiled::source_key(
                     &source,
-                )
-                .map_err(|err| {
-                    log::debug!("Naga generated shader:\n{source}");
-                    crate::PipelineError::Linkage(stage_bit, format!("Metal: {err}"))
-                })?;
+                    options.lang_version,
+                    preserve_invariance,
+                );
+                let precompiled = if enable_logging {
+                    None
+                } else {
+                    super::precompiled::dump(
+                        key,
+                        &source,
+                        options.lang_version,
+                        preserve_invariance,
+                    );
+                    super::precompiled::find(key).and_then(|metallib| {
+                        super::library_from_metallib::new_library_from_metallib_bytes(
+                            &self.shared.device,
+                            metallib,
+                        )
+                        .inspect_err(|err| {
+                            log::warn!("Loading the precompiled library {key:016x}: {err}");
+                        })
+                        .ok()
+                    })
+                };
+
+                let library = match precompiled {
+                    Some(library) => library,
+                    None => compile_msl_library(
+                        &self.shared.device,
+                        self.shared.private_caps.msl_version,
+                        enable_logging,
+                        &source,
+                    )
+                    .map_err(|err| {
+                        log::debug!("Naga generated shader:\n{source}");
+                        crate::PipelineError::Linkage(stage_bit, format!("Metal: {err}"))
+                    })?,
+                };
 
                 let ep_index = module
                     .entry_points
