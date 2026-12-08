@@ -42,6 +42,12 @@ Bottom level categories:
 
 ## Unreleased
 
+### Bug Fixes
+
+#### Metal
+
+- Skip the render indirect command buffer probe in the iOS Simulator, whose device aborts the app on it instead of failing the probe.
+
 ## v31.0.1 (2026-12-04)
 
 ### Bug Fixes
