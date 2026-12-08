@@ -84,6 +84,10 @@ impl AdapterInterface for CustomAdapter {
         Vec::new()
     }
 
+    fn ray_tracing_invocation_reorder_mode(&self) -> wgpu::RayTracingInvocationReorderMode {
+        wgpu::RayTracingInvocationReorderMode::None
+    }
+
     fn is_surface_supported(&self, _surface: &DispatchSurface) -> bool {
         unimplemented!()
     }
@@ -128,7 +132,15 @@ impl DeviceInterface for CustomDevice {
         unimplemented!()
     }
 
+    fn is_surface_supported(&self, _surface: &DispatchSurface) -> bool {
+        unimplemented!()
+    }
+
     fn adapter_info(&self) -> wgpu::AdapterInfo {
+        unimplemented!()
+    }
+
+    fn queue(&self) -> DispatchQueue {
         unimplemented!()
     }
 
@@ -189,6 +201,13 @@ impl DeviceInterface for CustomDevice {
     ) -> wgpu::custom::DispatchComputePipeline {
         let module = desc.module.as_custom::<CustomShaderModule>().unwrap();
         wgpu::custom::DispatchComputePipeline::custom(CustomComputePipeline(module.0.clone()))
+    }
+
+    fn create_ray_tracing_pipeline(
+        &self,
+        _desc: &wgpu::RayTracingPipelineDescriptor<'_>,
+    ) -> wgpu::custom::DispatchRayTracingPipeline {
+        unimplemented!()
     }
 
     unsafe fn create_pipeline_cache(
@@ -337,7 +356,7 @@ impl QueueInterface for CustomQueue {
         &self,
         _buffer: &wgpu::custom::DispatchBuffer,
         _offset: wgpu::BufferAddress,
-        _staging_buffer: &wgpu::custom::DispatchQueueWriteBuffer,
+        _staging_buffer: wgpu::custom::DispatchQueueWriteBuffer,
     ) {
         unimplemented!()
     }
@@ -355,7 +374,7 @@ impl QueueInterface for CustomQueue {
     fn submit(
         &self,
         _command_buffers: &mut dyn Iterator<Item = wgpu::custom::DispatchCommandBuffer>,
-    ) -> u64 {
+    ) -> Option<u64> {
         unimplemented!()
     }
 
@@ -380,6 +399,10 @@ impl QueueInterface for CustomQueue {
     fn compact_blas(&self, _blas: &DispatchBlas) -> (Option<u64>, DispatchBlas) {
         unimplemented!()
     }
+
+    fn present(&self, _detail: &wgpu::custom::DispatchSurfaceOutputDetail) {
+        unimplemented!()
+    }
 }
 
 #[derive(Debug)]
@@ -387,6 +410,9 @@ pub struct CustomComputePipeline(pub Counter);
 
 impl ComputePipelineInterface for CustomComputePipeline {
     fn get_bind_group_layout(&self, _index: u32) -> wgpu::custom::DispatchBindGroupLayout {
+        unimplemented!()
+    }
+    fn get_subgroup_size(&self) -> Option<u32> {
         unimplemented!()
     }
 }

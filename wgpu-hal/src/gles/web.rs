@@ -1,13 +1,14 @@
 use alloc::{format, string::String, vec::Vec};
 
 use glow::HasContext;
-use parking_lot::{Mutex, RwLock};
 use wasm_bindgen::{JsCast, JsValue};
+use wgpu_sync::{Mutex, RwLock};
 
 use super::TextureFormatDesc;
 
 /// A wrapper around a [`glow::Context`] to provide a fake `lock()` api that makes it compatible
 /// with the `AdapterContext` API from the EGL implementation.
+#[derive(Debug)]
 pub struct AdapterContext {
     pub glow_context: glow::Context,
     pub webgl2_context: web_sys::WebGl2RenderingContext,
@@ -107,9 +108,7 @@ impl Instance {
 }
 
 #[cfg(send_sync)]
-unsafe impl Sync for Instance {}
-#[cfg(send_sync)]
-unsafe impl Send for Instance {}
+static_assertions::assert_impl_all!(Instance: Send, Sync);
 
 impl crate::Instance for Instance {
     type A = super::Api;
@@ -179,6 +178,44 @@ impl crate::Instance for Instance {
     }
 }
 
+impl super::Adapter {
+    /// Creates a new external adapter from an existing WebGL2 rendering context.
+    ///
+    /// # Safety
+    ///
+    /// - The underlying WebGL2 context must be valid (not lost).
+    /// - The underlying WebGL2 context must be valid when interfacing with any objects returned by
+    ///   wgpu-hal from this adapter.
+    /// - The underlying WebGL2 context must be valid when dropping this adapter and when
+    ///   dropping any objects returned from this adapter.
+    pub unsafe fn new_external(
+        webgl2_context: web_sys::WebGl2RenderingContext,
+        options: wgt::GlBackendOptions,
+    ) -> Option<crate::ExposedAdapter<super::Api>> {
+        let glow_context = glow::Context::from_webgl2_context(webgl2_context.clone());
+        unsafe {
+            Self::expose(
+                AdapterContext {
+                    glow_context,
+                    webgl2_context,
+                },
+                options,
+            )
+        }
+    }
+
+    pub fn adapter_context(&self) -> &AdapterContext {
+        &self.shared.context
+    }
+}
+
+impl super::Device {
+    /// Returns the underlying WebGL2 `AdapterContext`.
+    pub fn context(&self) -> &AdapterContext {
+        &self.shared.context
+    }
+}
+
 #[derive(Debug)]
 pub struct Surface {
     canvas: Canvas,
@@ -227,6 +264,7 @@ impl Surface {
         &self,
         _suf_texture: super::Texture,
         context: &AdapterContext,
+        _damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), crate::SurfaceError> {
         let gl = &context.glow_context;
         let swapchain = self.swapchain.read();
@@ -234,7 +272,7 @@ impl Surface {
             "need to configure surface before presenting",
         ))?;
 
-        if swapchain.format.is_srgb() {
+        if swapchain.format.has_srgb_suffix() {
             // Important to set the viewport since we don't know in what state the user left it.
             unsafe {
                 gl.viewport(
@@ -337,7 +375,7 @@ impl crate::Surface for Surface {
         }
         {
             let mut srgb_present_program = self.srgb_present_program.lock();
-            if srgb_present_program.is_none() && config.format.is_srgb() {
+            if srgb_present_program.is_none() && config.format.has_srgb_suffix() {
                 *srgb_present_program = Some(unsafe { Self::create_srgb_present_program(gl) });
             }
         }

@@ -65,8 +65,8 @@ struct Example {
 const CAM_LOOK_AT: Vec3 = Vec3::new(0.0, 1.0, -1.5);
 
 fn create_matrix(config: &wgpu::SurfaceConfiguration) -> Uniforms {
-    let view = Mat4::look_at_rh(CAM_LOOK_AT, Vec3::ZERO, Vec3::Y);
-    let proj = Mat4::perspective_rh(
+    let view = glam::camera::rh::view::look_at_mat4(CAM_LOOK_AT, Vec3::ZERO, Vec3::Y);
+    let proj = glam::camera::rh::proj::directx::perspective(
         59.0_f32.to_radians(),
         config.width as f32 / config.height as f32,
         0.1,
@@ -196,11 +196,11 @@ impl crate::framework::Example for Example {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[VertexBufferLayout {
+                buffers: &[Some(VertexBufferLayout {
                     array_stride: mem::size_of::<Vertex>() as wgpu::BufferAddress,
                     step_mode: Default::default(),
                     attributes: &vertex_attr_array![0 => Float32x3, 1 => Float32x3],
-                }],
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -218,12 +218,7 @@ impl crate::framework::Example for Example {
             cache: None,
         });
 
-        tlas[0] = Some(wgpu::TlasInstance::new(
-            &blas,
-            [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-            0,
-            0xFF,
-        ));
+        tlas[0] = Some(wgpu::TlasInstance::from_blas_untransformed(&blas));
 
         let mut encoder =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -345,7 +340,7 @@ pub fn main() {
 }
 
 #[cfg(test)]
-#[wgpu_test::gpu_test]
+#[wgpu_test::apply(wgpu_test::gpu_test!)]
 pub static TEST: crate::framework::ExampleTestParams = crate::framework::ExampleTestParams {
     name: "ray_shadows",
     image_path: "/examples/features/src/ray_shadows/screenshot.png",
@@ -354,7 +349,7 @@ pub static TEST: crate::framework::ExampleTestParams = crate::framework::Example
     optional_features: wgpu::Features::default(),
     base_test_parameters: wgpu_test::TestParameters::default()
         // https://github.com/gfx-rs/wgpu/issues/9100
-        .expect_fail(wgpu_test::FailureCase::backend(wgpu::Backends::METAL)),
+        .disable_mtl_shader_validation(),
     comparisons: &[wgpu_test::ComparisonType::Mean(0.02)],
     _phantom: std::marker::PhantomData::<Example>,
 };

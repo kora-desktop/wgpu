@@ -285,6 +285,8 @@ enum LiteralVector {
     F64(ArrayVec<f64, { crate::VectorSize::MAX }>),
     F32(ArrayVec<f32, { crate::VectorSize::MAX }>),
     F16(ArrayVec<f16, { crate::VectorSize::MAX }>),
+    U16(ArrayVec<u16, { crate::VectorSize::MAX }>),
+    I16(ArrayVec<i16, { crate::VectorSize::MAX }>),
     U32(ArrayVec<u32, { crate::VectorSize::MAX }>),
     I32(ArrayVec<i32, { crate::VectorSize::MAX }>),
     U64(ArrayVec<u64, { crate::VectorSize::MAX }>),
@@ -301,6 +303,8 @@ impl LiteralVector {
             LiteralVector::F64(ref v) => v.len(),
             LiteralVector::F32(ref v) => v.len(),
             LiteralVector::F16(ref v) => v.len(),
+            LiteralVector::U16(ref v) => v.len(),
+            LiteralVector::I16(ref v) => v.len(),
             LiteralVector::U32(ref v) => v.len(),
             LiteralVector::I32(ref v) => v.len(),
             LiteralVector::U64(ref v) => v.len(),
@@ -321,6 +325,8 @@ impl LiteralVector {
         match literal {
             Literal::F64(e) => Self::F64(arrayvec_of(e)),
             Literal::F32(e) => Self::F32(arrayvec_of(e)),
+            Literal::U16(e) => Self::U16(arrayvec_of(e)),
+            Literal::I16(e) => Self::I16(arrayvec_of(e)),
             Literal::U32(e) => Self::U32(arrayvec_of(e)),
             Literal::I32(e) => Self::I32(arrayvec_of(e)),
             Literal::U64(e) => Self::U64(arrayvec_of(e)),
@@ -354,6 +360,8 @@ impl LiteralVector {
             }};
         }
         Ok(match components[0] {
+            Literal::I16(_) => compose_literals!(components, I16, I16),
+            Literal::U16(_) => compose_literals!(components, U16, U16),
             Literal::I32(_) => compose_literals!(components, I32, I32),
             Literal::U32(_) => compose_literals!(components, U32, U32),
             Literal::I64(_) => compose_literals!(components, I64, I64),
@@ -385,6 +393,8 @@ impl LiteralVector {
             LiteralVector::F64(ref v) => decompose_literals!(v, F64),
             LiteralVector::F32(ref v) => decompose_literals!(v, F32),
             LiteralVector::F16(ref v) => decompose_literals!(v, F16),
+            LiteralVector::U16(ref v) => decompose_literals!(v, U16),
+            LiteralVector::I16(ref v) => decompose_literals!(v, I16),
             LiteralVector::U32(ref v) => decompose_literals!(v, U32),
             LiteralVector::I32(ref v) => decompose_literals!(v, I32),
             LiteralVector::U64(ref v) => decompose_literals!(v, U64),
@@ -622,6 +632,19 @@ where
     }
 }
 
+/// The dot product of `a` and `b`.  Return `None` if it is not finite.
+fn float_dot<F>(a: &[F], b: &[F]) -> Option<F>
+where
+    F: num_traits::Float,
+{
+    let result = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&aa, &bb)| aa * bb)
+        .fold(F::zero(), |acc, x| acc + x);
+    result.is_finite().then_some(result)
+}
+
 #[derive(Debug)]
 enum Behavior<'a> {
     Wgsl(WgslRestrictions<'a>),
@@ -809,7 +832,7 @@ impl ExpressionKindTracker {
                     arg3.map(|arg| self.type_of(arg))
                         .unwrap_or(ExpressionKind::Const),
                 ),
-            Expression::As { expr, .. } => self.type_of(expr),
+            Expression::As { expr, .. } | Expression::Bitcast { expr, .. } => self.type_of(expr),
             Expression::Select {
                 condition,
                 accept,
@@ -876,6 +899,16 @@ pub enum ConstantEvaluatorError {
     InvalidMathArgCount(crate::MathFunction, usize, usize),
     #[error("{0} built-in function argument is out of valid range")]
     InvalidMathArgValue(String),
+    #[error(
+        "`offset` + `count` must be at most {width}, the bit width of the operand of the \
+         {builtin} built-in function, but {offset} + {count} is greater"
+    )]
+    BitfieldRangeTooLarge {
+        builtin: &'static str,
+        offset: u32,
+        count: u32,
+        width: u32,
+    },
     #[error("Cannot apply relational function to type")]
     InvalidRelationalArg(RelationalFunction),
     #[error("value of `low` is greater than `high` for clamp built-in function")]
@@ -942,6 +975,8 @@ pub enum ConstantEvaluatorError {
     SelectAcceptRejectTypeMismatch,
     #[error("Cooperative operations can't be constant")]
     CooperativeOperation,
+    #[error("Type is too large")]
+    TypeTooLarge(Handle<Type>),
 }
 
 impl<'a> ConstantEvaluator<'a> {
@@ -1278,20 +1313,13 @@ impl<'a> ConstantEvaluator<'a> {
 
                 self.math(arg, arg1, arg2, arg3, fun, span)
             }
-            Expression::As {
-                convert,
-                expr,
-                kind,
-            } => {
+            Expression::As { expr, target } => {
                 let expr = self.check_and_get(expr)?;
-
-                match convert {
-                    Some(width) => self.cast(expr, crate::Scalar { kind, width }, span),
-                    None => Err(ConstantEvaluatorError::NotImplemented(
-                        "bitcast built-in function".into(),
-                    )),
-                }
+                self.cast(expr, target, span)
             }
+            Expression::Bitcast { .. } => Err(ConstantEvaluatorError::NotImplemented(
+                "bitcast built-in function".into(),
+            )),
             Expression::Select {
                 reject,
                 accept,
@@ -1331,9 +1359,8 @@ impl<'a> ConstantEvaluator<'a> {
             | Expression::ImageQuery { .. } => Err(ConstantEvaluatorError::ImageExpression),
             Expression::RayQueryProceedResult
             | Expression::RayQueryGetIntersection { .. }
-            | Expression::RayQueryVertexPositions { .. } => {
-                Err(ConstantEvaluatorError::RayQueryExpression)
-            }
+            | Expression::RayQueryVertexPositions { .. }
+            | Expression::HitObjectQuery { .. } => Err(ConstantEvaluatorError::RayQueryExpression),
             Expression::SubgroupBallotResult => Err(ConstantEvaluatorError::SubgroupExpression),
             Expression::SubgroupOperationResult { .. } => {
                 Err(ConstantEvaluatorError::SubgroupExpression)
@@ -1801,6 +1828,40 @@ impl<'a> ConstantEvaluator<'a> {
             crate::MathFunction::ReverseBits => {
                 component_wise_concrete_int!(self, span, [arg], |e| { Ok([e.reverse_bits()]) })
             }
+            crate::MathFunction::ExtractBits => {
+                // https://www.w3.org/TR/WGSL/#extractBits-signed-builtin
+                let (offset, count) = self.bitfield_range(arg1.unwrap(), arg2.unwrap(), span)?;
+                let e = self.extract_vec(arg, true)?;
+
+                let result = match_literal_vector!(match e => LiteralVector {
+                    I16 => |e| { extract_bits(e, offset, count)? },
+                    U16 => |e| { extract_bits(e, offset, count)? },
+                    I32 => |e| { extract_bits(e, offset, count)? },
+                    U32 => |e| { extract_bits(e, offset, count)? },
+                    I64 => |e| { extract_bits(e, offset, count)? },
+                    U64 => |e| { extract_bits(e, offset, count)? },
+                })?;
+                result.register_as_evaluated_expr(self, span)
+            }
+            crate::MathFunction::InsertBits => {
+                // https://www.w3.org/TR/WGSL/#insertBits-builtin
+                let (offset, count) = self.bitfield_range(arg2.unwrap(), arg3.unwrap(), span)?;
+                let e = self.extract_vec(arg, true)?;
+                let newbits = self.extract_vec(arg1.unwrap(), true)?;
+                if e.len() != newbits.len() {
+                    return Err(ConstantEvaluatorError::InvalidMathArg);
+                }
+
+                let result = match_literal_vector!(match (e, newbits) => LiteralVector {
+                    I16 => |e, n| { insert_bits(e, n, offset, count)? },
+                    U16 => |e, n| { insert_bits(e, n, offset, count)? },
+                    I32 => |e, n| { insert_bits(e, n, offset, count)? },
+                    U32 => |e, n| { insert_bits(e, n, offset, count)? },
+                    I64 => |e, n| { insert_bits(e, n, offset, count)? },
+                    U64 => |e, n| { insert_bits(e, n, offset, count)? },
+                })?;
+                result.register_as_evaluated_expr(self, span)
+            }
             crate::MathFunction::FirstTrailingBit => {
                 component_wise_concrete_int(self, span, [arg], |ci| Ok(first_trailing_bit(ci)))
             }
@@ -1822,22 +1883,6 @@ impl<'a> ConstantEvaluator<'a> {
                 let e2 = self.extract_vec(arg1.unwrap(), false)?;
                 if e1.len() != e2.len() {
                     return Err(ConstantEvaluatorError::InvalidMathArg);
-                }
-
-                fn float_dot_checked<P>(a: &[P], b: &[P]) -> Result<P, ConstantEvaluatorError>
-                where
-                    P: num_traits::Float,
-                {
-                    let result = a
-                        .iter()
-                        .zip(b.iter())
-                        .map(|(&aa, &bb)| aa * bb)
-                        .fold(P::zero(), |acc, x| acc + x);
-                    if result.is_finite() {
-                        Ok(result)
-                    } else {
-                        Err(ConstantEvaluatorError::Overflow("in dot built-in".into()))
-                    }
                 }
 
                 fn int_dot_checked<P>(a: &[P], b: &[P]) -> Result<P, ConstantEvaluatorError>
@@ -1870,7 +1915,11 @@ impl<'a> ConstantEvaluator<'a> {
                 }
 
                 let result = match_literal_vector!(match (e1, e2) => Literal {
-                    Float => |e1, e2| { float_dot_checked(e1, e2)? },
+                    Float => |e1, e2| {
+                        float_dot(e1, e2).ok_or_else(|| {
+                            ConstantEvaluatorError::Overflow("in mathfunction::dot".into())
+                        })?
+                    },
                     AbstractInt => |e1, e2 | { int_dot_checked(e1, e2)? },
                     I32 => |e1, e2| { int_dot_wrapping(e1, e2) },
                     U32 => |e1, e2| { int_dot_wrapping(e1, e2) },
@@ -1949,23 +1998,71 @@ impl<'a> ConstantEvaluator<'a> {
                 })?;
                 result.register_as_evaluated_expr(self, span)
             }
+            crate::MathFunction::FaceForward => {
+                // https://www.w3.org/TR/WGSL/#faceForward-builtin
+                let e1 = self.extract_vec(arg, false)?;
+                let e2 = self.extract_vec(arg1.unwrap(), false)?;
+                let e3 = self.extract_vec(arg2.unwrap(), false)?;
+                if e1.len() != e2.len() || e1.len() != e3.len() {
+                    return Err(ConstantEvaluatorError::InvalidMathArg);
+                }
+
+                let result = match_literal_vector!(match (e1, e2, e3) => LiteralVector {
+                    Float => |e1, e2, e3| {
+                        float_face_forward(e1, e2, e3).ok_or_else(|| {
+                            ConstantEvaluatorError::Overflow("in mathfunction::faceforward".into())
+                        })?
+                    },
+                })?;
+                result.register_as_evaluated_expr(self, span)
+            }
+            crate::MathFunction::Reflect => {
+                // https://www.w3.org/TR/WGSL/#reflect-builtin
+                let e1 = self.extract_vec(arg, false)?;
+                let e2 = self.extract_vec(arg1.unwrap(), false)?;
+                if e1.len() != e2.len() {
+                    return Err(ConstantEvaluatorError::InvalidMathArg);
+                }
+
+                let result = match_literal_vector!(match (e1, e2) => LiteralVector {
+                    Float => |e1, e2| {
+                        float_reflect(e1, e2)
+                            .ok_or_else(|| ConstantEvaluatorError::Overflow("in mathfunction::reflect".into()))?
+                    },
+                })?;
+                result.register_as_evaluated_expr(self, span)
+            }
+            crate::MathFunction::Refract => {
+                // https://www.w3.org/TR/WGSL/#refract-builtin
+                let e1 = self.extract_vec(arg, false)?;
+                let e2 = self.extract_vec(arg1.unwrap(), false)?;
+                // `e3` is the scalar ratio of indices of refraction, extracted
+                // as a LiteralVector like `e1` and `e2`.
+                let e3 = self.extract_vec(arg2.unwrap(), true)?;
+                if e1.len() != e2.len() || e3.len() != 1 {
+                    return Err(ConstantEvaluatorError::InvalidMathArg);
+                }
+
+                let result = match_literal_vector!(match (e1, e2, e3) => LiteralVector {
+                    Float => |e1, e2, e3| {
+                        float_refract(e1, e2, e3[0])
+                            .ok_or_else(|| ConstantEvaluatorError::Overflow("in mathfunction::refract".into()))?
+                    },
+                })?;
+                result.register_as_evaluated_expr(self, span)
+            }
 
             // unimplemented
             crate::MathFunction::Modf
             | crate::MathFunction::Frexp
             | crate::MathFunction::Ldexp
             | crate::MathFunction::Outer
-            | crate::MathFunction::FaceForward
-            | crate::MathFunction::Reflect
-            | crate::MathFunction::Refract
             | crate::MathFunction::Mix
             | crate::MathFunction::SmoothStep
             | crate::MathFunction::Inverse
             | crate::MathFunction::Transpose
             | crate::MathFunction::Determinant
             | crate::MathFunction::QuantizeToF16
-            | crate::MathFunction::ExtractBits
-            | crate::MathFunction::InsertBits
             | crate::MathFunction::Pack4x8snorm
             | crate::MathFunction::Pack4x8unorm
             | crate::MathFunction::Pack2x16snorm
@@ -2153,6 +2250,26 @@ impl<'a> ConstantEvaluator<'a> {
                 }
                 LiteralVector::from_literal_vec(components_out)
             }
+            _ => Err(ConstantEvaluatorError::InvalidMathArg),
+        }
+    }
+
+    /// Extract the `offset` and `count` arguments shared by the `extractBits`
+    /// and `insertBits` built ins, both of which are `u32` scalars.
+    fn bitfield_range(
+        &mut self,
+        offset: Handle<Expression>,
+        count: Handle<Expression>,
+        span: Span,
+    ) -> Result<(u32, u32), ConstantEvaluatorError> {
+        let offset = self.eval_zero_value_and_splat(offset, span)?;
+        let count = self.eval_zero_value_and_splat(count, span)?;
+
+        match (&self.expressions[offset], &self.expressions[count]) {
+            (
+                &Expression::Literal(Literal::U32(offset)),
+                &Expression::Literal(Literal::U32(count)),
+            ) => Ok((offset, count)),
             _ => Err(ConstantEvaluatorError::InvalidMathArg),
         }
     }
@@ -2385,7 +2502,39 @@ impl<'a> ConstantEvaluator<'a> {
         let expr = match self.expressions[expr] {
             Expression::Literal(literal) => {
                 let literal = match target {
+                    Sc::I16 => Literal::I16(match literal {
+                        Literal::I16(v) => v,
+                        Literal::U16(v) => v as i16,
+                        Literal::I32(v) => v as i16,
+                        Literal::U32(v) => v as i16,
+                        Literal::F32(v) => v.clamp(i16::MIN as f32, i16::MAX as f32) as i16,
+                        Literal::F16(v) => {
+                            f16::to_f32(v).clamp(i16::MIN as f32, i16::MAX as f32) as i16
+                        }
+                        Literal::Bool(v) => v as i16,
+                        Literal::F64(_) | Literal::I64(_) | Literal::U64(_) => {
+                            return make_error();
+                        }
+                        Literal::AbstractInt(v) => v as i16,
+                        Literal::AbstractFloat(v) => v as i16,
+                    }),
+                    Sc::U16 => Literal::U16(match literal {
+                        Literal::I16(v) => v as u16,
+                        Literal::U16(v) => v,
+                        Literal::I32(v) => v as u16,
+                        Literal::U32(v) => v as u16,
+                        Literal::F32(v) => v.clamp(u16::MIN as f32, u16::MAX as f32) as u16,
+                        Literal::F16(v) => f16::to_u16(&v.max(f16::ZERO)).unwrap(),
+                        Literal::Bool(v) => v as u16,
+                        Literal::F64(_) | Literal::I64(_) | Literal::U64(_) => {
+                            return make_error();
+                        }
+                        Literal::AbstractInt(v) => v as u16,
+                        Literal::AbstractFloat(v) => v as u16,
+                    }),
                     Sc::I32 => Literal::I32(match literal {
+                        Literal::I16(v) => v as i32,
+                        Literal::U16(v) => v as i32,
                         Literal::I32(v) => v,
                         Literal::U32(v) => v as i32,
                         Literal::F32(v) => v.clamp(i32::min_float(), i32::max_float()) as i32,
@@ -2398,6 +2547,8 @@ impl<'a> ConstantEvaluator<'a> {
                         Literal::AbstractFloat(v) => i32::try_from_abstract(v)?,
                     }),
                     Sc::U32 => Literal::U32(match literal {
+                        Literal::I16(v) => v as u32,
+                        Literal::U16(v) => v as u32,
                         Literal::I32(v) => v as u32,
                         Literal::U32(v) => v,
                         Literal::F32(v) => v.clamp(u32::min_float(), u32::max_float()) as u32,
@@ -2411,6 +2562,8 @@ impl<'a> ConstantEvaluator<'a> {
                         Literal::AbstractFloat(v) => u32::try_from_abstract(v)?,
                     }),
                     Sc::I64 => Literal::I64(match literal {
+                        Literal::I16(v) => v as i64,
+                        Literal::U16(v) => v as i64,
                         Literal::I32(v) => v as i64,
                         Literal::U32(v) => v as i64,
                         Literal::F32(v) => v.clamp(i64::min_float(), i64::max_float()) as i64,
@@ -2423,6 +2576,8 @@ impl<'a> ConstantEvaluator<'a> {
                         Literal::AbstractFloat(v) => i64::try_from_abstract(v)?,
                     }),
                     Sc::U64 => Literal::U64(match literal {
+                        Literal::I16(v) => v as u64,
+                        Literal::U16(v) => v as u64,
                         Literal::I32(v) => v as u64,
                         Literal::U32(v) => v as u64,
                         Literal::F32(v) => v.clamp(u64::min_float(), u64::max_float()) as u64,
@@ -2440,6 +2595,8 @@ impl<'a> ConstantEvaluator<'a> {
                         Literal::F32(v) => f16::from_f32(v),
                         Literal::F64(v) => f16::from_f64(v),
                         Literal::Bool(v) => f16::from_u32(v as u32).unwrap(),
+                        Literal::I16(v) => f16::from_f32(v as f32),
+                        Literal::U16(v) => f16::from_f32(v as f32),
                         Literal::I64(v) => f16::from_i64(v).unwrap(),
                         Literal::U64(v) => f16::from_u64(v).unwrap(),
                         Literal::I32(v) => f16::from_i32(v).unwrap(),
@@ -2448,6 +2605,8 @@ impl<'a> ConstantEvaluator<'a> {
                         Literal::AbstractInt(v) => f16::try_from_abstract(v)?,
                     }),
                     Sc::F32 => Literal::F32(match literal {
+                        Literal::I16(v) => v as f32,
+                        Literal::U16(v) => v as f32,
                         Literal::I32(v) => v as f32,
                         Literal::U32(v) => v as f32,
                         Literal::F32(v) => v,
@@ -2460,6 +2619,8 @@ impl<'a> ConstantEvaluator<'a> {
                         Literal::AbstractFloat(v) => f32::try_from_abstract(v)?,
                     }),
                     Sc::F64 => Literal::F64(match literal {
+                        Literal::I16(v) => v as f64,
+                        Literal::U16(v) => v as f64,
                         Literal::I32(v) => v as f64,
                         Literal::U32(v) => v as f64,
                         Literal::F16(v) => f16::to_f64(v),
@@ -2471,6 +2632,8 @@ impl<'a> ConstantEvaluator<'a> {
                         Literal::AbstractFloat(v) => f64::try_from_abstract(v)?,
                     }),
                     Sc::BOOL => Literal::Bool(match literal {
+                        Literal::I16(v) => v != 0,
+                        Literal::U16(v) => v != 0,
                         Literal::I32(v) => v != 0,
                         Literal::U32(v) => v != 0,
                         Literal::F32(v) => v != 0.0,
@@ -2596,7 +2759,14 @@ impl<'a> ConstantEvaluator<'a> {
             }
         };
         let mut layouter = core::mem::take(self.layouter);
-        layouter.update(self.to_ctx()).unwrap();
+        layouter.update(self.to_ctx()).map_err(|err| {
+            // The layouter operates lazily, so the error
+            // could be for any pending type.
+            let crate::proc::LayoutErrorInner::TooLarge = err.inner else {
+                unreachable!("unexpected layout error: {err:?}");
+            };
+            ConstantEvaluatorError::TypeTooLarge(err.ty)
+        })?;
         *self.layouter = layouter;
 
         let new_base_stride = self.layouter[new_base].to_stride();
@@ -2630,6 +2800,7 @@ impl<'a> ConstantEvaluator<'a> {
         let expr = match self.expressions[expr] {
             Expression::Literal(value) => Expression::Literal(match op {
                 UnaryOperator::Negate => match value {
+                    Literal::I16(v) => Literal::I16(v.wrapping_neg()),
                     Literal::I32(v) => Literal::I32(v.wrapping_neg()),
                     Literal::I64(v) => Literal::I64(v.wrapping_neg()),
                     Literal::F32(v) => Literal::F32(-v),
@@ -2644,8 +2815,10 @@ impl<'a> ConstantEvaluator<'a> {
                     _ => return Err(ConstantEvaluatorError::InvalidUnaryOpArg),
                 },
                 UnaryOperator::BitwiseNot => match value {
+                    Literal::I16(v) => Literal::I16(!v),
                     Literal::I32(v) => Literal::I32(!v),
                     Literal::I64(v) => Literal::I64(!v),
+                    Literal::U16(v) => Literal::U16(!v),
                     Literal::U32(v) => Literal::U32(!v),
                     Literal::U64(v) => Literal::U64(!v),
                     Literal::AbstractInt(v) => Literal::AbstractInt(!v),
@@ -2657,7 +2830,7 @@ impl<'a> ConstantEvaluator<'a> {
                 components: ref src_components,
             } => {
                 match self.types[ty].inner {
-                    TypeInner::Vector { .. } | TypeInner::Matrix { .. } => (),
+                    TypeInner::Vector { .. } => (),
                     _ => return Err(ConstantEvaluatorError::InvalidUnaryOpArg),
                 }
 
@@ -2718,6 +2891,69 @@ impl<'a> ConstantEvaluator<'a> {
                     BinaryOperator::GreaterEqual => Literal::Bool(left_value >= right_value),
 
                     _ => match (left_value, right_value) {
+                        (Literal::I16(a), Literal::I16(b)) => Literal::I16(match op {
+                            BinaryOperator::Add => a.wrapping_add(b),
+                            BinaryOperator::Subtract => a.wrapping_sub(b),
+                            BinaryOperator::Multiply => a.wrapping_mul(b),
+                            BinaryOperator::Divide => a.checked_div(b).ok_or_else(|| {
+                                if b == 0 {
+                                    ConstantEvaluatorError::DivisionByZero
+                                } else {
+                                    ConstantEvaluatorError::Overflow("division".into())
+                                }
+                            })?,
+                            BinaryOperator::Modulo => a.checked_rem(b).ok_or_else(|| {
+                                if b == 0 {
+                                    ConstantEvaluatorError::RemainderByZero
+                                } else {
+                                    ConstantEvaluatorError::Overflow("remainder".into())
+                                }
+                            })?,
+                            BinaryOperator::And => a & b,
+                            BinaryOperator::ExclusiveOr => a ^ b,
+                            BinaryOperator::InclusiveOr => a | b,
+                            _ => return Err(ConstantEvaluatorError::InvalidBinaryOpArgs),
+                        }),
+                        (Literal::I16(a), Literal::U32(b)) => Literal::I16(match op {
+                            BinaryOperator::ShiftLeft => {
+                                if (if a.is_negative() { !a } else { a }).leading_zeros() <= b {
+                                    return Err(ConstantEvaluatorError::Overflow("<<".to_string()));
+                                }
+                                a.checked_shl(b)
+                                    .ok_or(ConstantEvaluatorError::ShiftedMoreThan32Bits)?
+                            }
+                            BinaryOperator::ShiftRight => a
+                                .checked_shr(b)
+                                .ok_or(ConstantEvaluatorError::ShiftedMoreThan32Bits)?,
+                            _ => return Err(ConstantEvaluatorError::InvalidBinaryOpArgs),
+                        }),
+                        (Literal::U16(a), Literal::U16(b)) => Literal::U16(match op {
+                            BinaryOperator::Add => a.wrapping_add(b),
+                            BinaryOperator::Subtract => a.wrapping_sub(b),
+                            BinaryOperator::Multiply => a.wrapping_mul(b),
+                            BinaryOperator::Divide => a
+                                .checked_div(b)
+                                .ok_or(ConstantEvaluatorError::DivisionByZero)?,
+                            BinaryOperator::Modulo => a
+                                .checked_rem(b)
+                                .ok_or(ConstantEvaluatorError::RemainderByZero)?,
+                            BinaryOperator::And => a & b,
+                            BinaryOperator::ExclusiveOr => a ^ b,
+                            BinaryOperator::InclusiveOr => a | b,
+                            _ => return Err(ConstantEvaluatorError::InvalidBinaryOpArgs),
+                        }),
+                        (Literal::U16(a), Literal::U32(b)) => Literal::U16(match op {
+                            BinaryOperator::ShiftLeft => a
+                                .checked_mul(
+                                    1u16.checked_shl(b)
+                                        .ok_or(ConstantEvaluatorError::ShiftedMoreThan32Bits)?,
+                                )
+                                .ok_or(ConstantEvaluatorError::Overflow("<<".to_string()))?,
+                            BinaryOperator::ShiftRight => a
+                                .checked_shr(b)
+                                .ok_or(ConstantEvaluatorError::ShiftedMoreThan32Bits)?,
+                            _ => return Err(ConstantEvaluatorError::InvalidBinaryOpArgs),
+                        }),
                         (Literal::I32(a), Literal::I32(b)) => Literal::I32(match op {
                             BinaryOperator::Add => a.wrapping_add(b),
                             BinaryOperator::Subtract => a.wrapping_sub(b),
@@ -3496,13 +3732,17 @@ impl<'a> ConstantEvaluator<'a> {
                 },
             ) => {
                 let ty_deets = |ty| {
-                    let (size, scalar) = self.types[ty].inner.vector_size_and_scalar().unwrap();
-                    (size.unwrap(), scalar)
+                    self.types[ty]
+                        .inner
+                        .vector_size_and_scalar()
+                        .map(|(size, scalar)| {
+                            (size.expect("expected vector type, not scalar type"), scalar)
+                        })
                 };
 
                 let expected_vec_size = {
                     let [(reject_vec_size, _), (accept_vec_size, _)] =
-                        [reject_ty, accept_ty].map(ty_deets);
+                        [reject_ty, accept_ty].map(|ty| ty_deets(ty).unwrap());
 
                     if reject_vec_size != accept_vec_size {
                         return Err(ConstantEvaluatorError::SelectVecRejectAcceptSizeMismatch {
@@ -3521,7 +3761,10 @@ impl<'a> ConstantEvaluator<'a> {
                         ty: condition_ty,
                         components: ref condition_components,
                     } => {
-                        let (condition_vec_size, condition_scalar) = ty_deets(condition_ty);
+                        let Some((condition_vec_size, condition_scalar)) = ty_deets(condition_ty)
+                        else {
+                            return Err(ConstantEvaluatorError::SelectConditionNotAVecBool);
+                        };
                         if condition_scalar.kind != ScalarKind::Bool {
                             return Err(ConstantEvaluatorError::SelectConditionNotAVecBool);
                         }
@@ -3546,8 +3789,8 @@ impl<'a> ConstantEvaluator<'a> {
                     components: reject_components
                         .clone()
                         .into_iter()
-                        .zip(accept_components.clone().into_iter())
-                        .zip(condition_components.into_iter())
+                        .zip(accept_components.clone())
+                        .zip(condition_components)
                         .map(|((reject, accept), condition)| {
                             let reject_scalar = match &self.expressions[reject] {
                                 &Expression::Literal(lit) => lit.scalar(),
@@ -3562,6 +3805,320 @@ impl<'a> ConstantEvaluator<'a> {
             _ => Err(ConstantEvaluatorError::SelectAcceptRejectTypeMismatch),
         }
     }
+}
+
+/// If `dot(e2, e3)` is negative, `e1` returns, otherwise `-e1`.
+fn float_face_forward<F>(
+    e1: &[F],
+    e2: &[F],
+    e3: &[F],
+) -> Option<ArrayVec<F, { crate::VectorSize::MAX }>>
+where
+    F: num_traits::Float,
+{
+    let d = float_dot(e2, e3)?;
+
+    let mut out = ArrayVec::new();
+    for &e in e1 {
+        out.push(if d < F::zero() { e } else { -e });
+    }
+    Some(out)
+}
+
+/// The reflection of incident vector `e1` off a surface oriented `e2`,
+/// `e1 - 2 * dot(e2, e1) * e2`.
+fn float_reflect<F>(e1: &[F], e2: &[F]) -> Option<ArrayVec<F, { crate::VectorSize::MAX }>>
+where
+    F: num_traits::Float,
+{
+    let d = float_dot(e2, e1)?;
+    let two = F::one() + F::one();
+
+    let mut out = ArrayVec::new();
+    for (&a, &b) in e1.iter().zip(e2) {
+        let r = a - two * d * b;
+        if !r.is_finite() {
+            return None;
+        }
+        out.push(r);
+    }
+    Some(out)
+}
+
+/// The refraction of incident vector `e1` through a surface with normal `e2`,
+/// for a ratio of indices of refraction `e3`.
+fn float_refract<F>(e1: &[F], e2: &[F], e3: F) -> Option<ArrayVec<F, { crate::VectorSize::MAX }>>
+where
+    F: num_traits::Float,
+{
+    let d = float_dot(e2, e1)?;
+    let one = F::one();
+
+    let k = one - e3 * e3 * (one - d * d);
+    if !k.is_finite() {
+        return None;
+    }
+
+    let mut out = ArrayVec::new();
+
+    // If there is total internal reflection, returns zero vector.
+    if k < F::zero() {
+        for _ in e1 {
+            out.push(F::zero());
+        }
+        return Some(out);
+    }
+
+    let scale = e3 * d + k.sqrt();
+    for (&a, &b) in e1.iter().zip(e2) {
+        let r = e3 * a - scale * b;
+        if !r.is_finite() {
+            return None;
+        }
+        out.push(r);
+    }
+    Some(out)
+}
+
+#[test]
+fn face_forward_smoke() {
+    #[track_caller]
+    fn ff(e1: &[f32], e2: &[f32], e3: &[f32]) -> Vec<f32> {
+        float_face_forward(e1, e2, e3).unwrap().to_vec()
+    }
+
+    // If `dot(e2, e3)` is negative, return `e1`, otherwise return `-e1`.
+    assert_eq!(ff(&[1.0, 2.0], &[-1.0, 0.0], &[1.0, 0.0]), [1.0, 2.0]);
+    assert_eq!(ff(&[1.0, 2.0], &[1.0, 0.0], &[1.0, 0.0]), [-1.0, -2.0]);
+
+    // Zero = flip `e1`.
+    assert_eq!(ff(&[1.0, 2.0], &[0.0, 1.0], &[1.0, 0.0]), [-1.0, -2.0]);
+
+    assert_eq!(
+        ff(&[1.0, 2.0, 3.0], &[-1.0, 0.0, 0.0], &[1.0, 0.0, 0.0]),
+        [1.0, 2.0, 3.0]
+    );
+
+    // Return None if `dot(e2, e3)` is too big to compute.
+    assert!(float_face_forward(&[1.0f32, 0.0], &[f32::MAX, 0.0], &[f32::MAX, 0.0]).is_none());
+}
+
+#[test]
+fn reflect_smoke() {
+    #[track_caller]
+    fn rf(e1: &[f32], e2: &[f32]) -> Vec<f32> {
+        float_reflect(e1, e2).unwrap().to_vec()
+    }
+
+    // Bouncing off a floor flips the component along the normal.
+    assert_eq!(rf(&[1.0, -1.0], &[0.0, 1.0]), [1.0, 1.0]);
+    assert_eq!(rf(&[1.0, -1.0, 0.0], &[0.0, 1.0, 0.0]), [1.0, 1.0, 0.0]);
+
+    // Head-on reverses the vector entirely.
+    assert_eq!(rf(&[1.0, 0.0], &[1.0, 0.0]), [-1.0, 0.0]);
+
+    // A surface parallel to the incident vector leaves it alone.
+    assert_eq!(rf(&[1.0, 0.0], &[0.0, 1.0]), [1.0, 0.0]);
+
+    assert!(float_reflect(&[1.0f32, 0.0], &[f32::MAX, 0.0]).is_none());
+}
+
+#[test]
+fn refract_smoke() {
+    #[track_caller]
+    fn rr(e1: &[f32], e2: &[f32], e3: f32) -> Vec<f32> {
+        float_refract(e1, e2, e3).unwrap().to_vec()
+    }
+
+    // No change if blending ratio is 1 and a straight surface collision.
+    assert_eq!(rr(&[0.0, -1.0], &[0.0, 1.0], 1.0), [0.0, -1.0]);
+    assert_eq!(rr(&[0.5, -0.5], &[0.0, 1.0], 1.0), [0.5, -0.5]);
+
+    // A normal facing the opposite way will bend vector to other side.
+    assert_eq!(rr(&[0.5, -0.5], &[0.0, -1.0], 1.0), [0.5, 0.5]);
+
+    // Ratios below 1 shorten the transmitted vector.
+    assert_eq!(rr(&[0.0, -1.0], &[0.0, 1.0], 0.5), [0.0, -1.0]);
+
+    // ‘no refraction possible’ means k goes negative and result is zero.
+    assert_eq!(rr(&[0.8, -0.6], &[0.0, 1.0], 2.0), [0.0, 0.0]);
+    assert_eq!(
+        rr(&[0.8, -0.6, 0.0], &[0.0, 1.0, 0.0], 2.0),
+        [0.0, 0.0, 0.0]
+    );
+
+    assert!(float_refract(&[1.0f32, 0.0], &[f32::MAX, 0.0], 1.0).is_none());
+    assert!(float_refract(&[1.0f32, 0.0], &[0.0, 1.0], f32::MAX).is_none());
+}
+
+/// Return a u32 according to the number of bits in `T`, the `w` of the
+/// `extractBits` and `insertBits` specifications.
+const fn bit_width<T>() -> u32 {
+    size_of::<T>() as u32 * 8
+}
+
+/// Reject the `offset` and `count` arguments of `extractBits` and `insertBits`
+/// if they select bits outside an operand `width` bits wide.
+///
+/// The WGSL specification says that this is a shader creation error if `offset`
+/// and `count` are const expressions, *even if the operand is not*, so the WGSL
+/// front end will fail immediately if it sees both are const.
+pub fn check_bitfield_range(
+    builtin: &'static str,
+    offset: u32,
+    count: u32,
+    width: u32,
+) -> Result<(), ConstantEvaluatorError> {
+    if u64::from(offset) + u64::from(count) > u64::from(width) {
+        return Err(ConstantEvaluatorError::BitfieldRangeTooLarge {
+            builtin,
+            offset,
+            count,
+            width,
+        });
+    }
+    Ok(())
+}
+
+fn extract_bits<T>(
+    e: &[T],
+    offset: u32,
+    count: u32,
+) -> Result<ArrayVec<T, { crate::VectorSize::MAX }>, ConstantEvaluatorError>
+where
+    T: num_traits::PrimInt,
+{
+    check_bitfield_range("extractBits", offset, count, bit_width::<T>())?;
+    let w = bit_width::<T>();
+
+    let mut out = ArrayVec::new();
+    for &e in e {
+        out.push(if count == 0 {
+            T::zero()
+        } else {
+            // Shift field up then shift back down.
+            // - if signed, the empty space fills with the field's top bit
+            // - if unsigned, the empty space will fill with zeroes
+            // count is never zero here
+            (e << (w - offset - count) as usize) >> (w - count) as usize
+        });
+    }
+    Ok(out)
+}
+
+fn insert_bits<T>(
+    e: &[T],
+    newbits: &[T],
+    offset: u32,
+    count: u32,
+) -> Result<ArrayVec<T, { crate::VectorSize::MAX }>, ConstantEvaluatorError>
+where
+    T: num_traits::PrimInt,
+{
+    check_bitfield_range("insertBits", offset, count, bit_width::<T>())?;
+    let w = bit_width::<T>();
+
+    let mut out = ArrayVec::new();
+    for (&e, &newbits) in e.iter().zip(newbits) {
+        out.push(if count == 0 {
+            e
+        } else {
+            let mask = (!T::zero()).unsigned_shr(w - count) << offset as usize;
+            (e & !mask) | ((newbits << offset as usize) & mask)
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+fn extract_bits_scalar<T: num_traits::PrimInt>(e: T, offset: u32, count: u32) -> T {
+    extract_bits(&[e], offset, count).unwrap()[0]
+}
+
+#[cfg(test)]
+fn insert_bits_scalar<T: num_traits::PrimInt>(e: T, newbits: T, offset: u32, count: u32) -> T {
+    insert_bits(&[e], &[newbits], offset, count).unwrap()[0]
+}
+
+#[test]
+fn extract_bits_smoke() {
+    // `count` of zero always yields zero, whatever `offset` selects.
+    assert_eq!(extract_bits_scalar(0xffffffff_u32, 0, 0), 0);
+    assert_eq!(extract_bits_scalar(-1_i32, 32, 0), 0);
+
+    // Selecting the whole width is the identity.
+    assert_eq!(extract_bits_scalar(0x12345678_u32, 0, 32), 0x12345678);
+    assert_eq!(extract_bits_scalar(i32::MIN, 0, 32), i32::MIN);
+
+    // Unsigned extraction fills the bits above the field with zero.
+    assert_eq!(extract_bits_scalar(0x12345678_u32, 8, 8), 0x56);
+    assert_eq!(extract_bits_scalar(0xf0000000_u32, 28, 4), 0xf);
+    assert_eq!(extract_bits_scalar(0x12345678_u32, 31, 1), 0);
+
+    // Signed extraction fills them from the top bit of the field instead.
+    assert_eq!(extract_bits_scalar(0x12345678_i32, 8, 8), 0x56);
+    assert_eq!(extract_bits_scalar(0x8_i32, 3, 1), -1);
+    assert_eq!(extract_bits_scalar(0xf0000000_u32 as i32, 28, 4), -1);
+    assert_eq!(extract_bits_scalar(0x70000000_i32, 28, 4), 7);
+
+    // Widths other than 32 use their own `w`.
+    assert_eq!(extract_bits_scalar(0x1234_u16, 4, 8), 0x23);
+    assert_eq!(extract_bits_scalar(-1_i16, 0, 16), -1);
+    assert_eq!(
+        extract_bits_scalar(0x123456789abcdef0_u64, 32, 32),
+        0x12345678
+    );
+    assert_eq!(extract_bits_scalar(-1_i64, 63, 1), -1);
+
+    // `offset + count` past the end of the type is a shader creation error.
+    assert!(extract_bits(&[0_u32], 30, 8).is_err());
+    assert!(extract_bits(&[0_u32], 33, 0).is_err());
+    assert!(extract_bits(&[0_u16], 8, 16).is_err());
+    assert!(extract_bits(&[0_u32], u32::MAX, u32::MAX).is_err());
+    assert!(extract_bits(&[0_u32], 32, 0).is_ok());
+}
+
+#[test]
+fn insert_bits_smoke() {
+    // `count` of zero leaves `e` untouched.
+    assert_eq!(
+        insert_bits_scalar(0x12345678_u32, 0xffffffff, 0, 0),
+        0x12345678
+    );
+    assert_eq!(insert_bits_scalar(-1_i32, 0, 32, 0), -1);
+
+    // Covering the whole width will replace `e` entirely.
+    assert_eq!(
+        insert_bits_scalar(0x12345678_u32, 0xdeadbeef, 0, 32),
+        0xdeadbeef
+    );
+    assert_eq!(insert_bits_scalar(0_i32, i32::MIN, 0, 32), i32::MIN);
+
+    // Only bits `offset..offset + count` are taken from `newbits`, and only its
+    // low `count` bits are used.
+    assert_eq!(insert_bits_scalar(0x12345678_u32, 0xff, 8, 8), 0x1234ff78);
+    assert_eq!(insert_bits_scalar(0x12345678_u32, 0xabcd, 8, 8), 0x1234cd78);
+    assert_eq!(insert_bits_scalar(0_u32, 0xf, 28, 4), 0xf0000000);
+    assert_eq!(insert_bits_scalar(0_u32, 1, 31, 1), 0x80000000);
+
+    // Signed operands set the sign bit like any other.
+    assert_eq!(insert_bits_scalar(0_i32, -1, 31, 1), i32::MIN);
+    assert_eq!(insert_bits_scalar(-1_i32, 0, 0, 31), i32::MIN);
+
+    // Widths other than 32 use their own `w`.
+    assert_eq!(insert_bits_scalar(0x1234_u16, 0xf, 4, 4), 0x12f4);
+    assert_eq!(insert_bits_scalar(0_i16, -1, 15, 1), i16::MIN);
+    assert_eq!(
+        insert_bits_scalar(0_u64, 0xffffffff, 32, 32),
+        0xffffffff00000000
+    );
+
+    // `offset + count` past the end of the type is a shader creation error.
+    assert!(insert_bits(&[0_u32], &[0], 30, 8).is_err());
+    assert!(insert_bits(&[0_u32], &[0], 33, 0).is_err());
+    assert!(insert_bits(&[0_u16], &[0], 8, 16).is_err());
+    assert!(insert_bits(&[0_u32], &[0], u32::MAX, u32::MAX).is_err());
+    assert!(insert_bits(&[0_u32], &[0], 32, 0).is_ok());
 }
 
 fn first_trailing_bit(concrete_int: ConcreteInt<1>) -> ConcreteInt<1> {
@@ -3918,8 +4475,8 @@ mod tests {
     use alloc::{vec, vec::Vec};
 
     use crate::{
-        Arena, BinaryOperator, Constant, Expression, FastHashMap, Handle, Literal, ScalarKind,
-        Type, TypeInner, UnaryOperator, UniqueArena, VectorSize,
+        Arena, BinaryOperator, Constant, Expression, FastHashMap, Handle, Literal, Type, TypeInner,
+        UnaryOperator, UniqueArena, VectorSize,
     };
 
     use super::{Behavior, ConstantEvaluator, ExpressionKindTracker, WgslRestrictions};
@@ -4345,8 +4902,7 @@ mod tests {
 
         let root = Expression::As {
             expr,
-            kind: ScalarKind::Bool,
-            convert: Some(crate::BOOL_WIDTH),
+            target: crate::Scalar::BOOL,
         };
 
         let expression_kind_tracker = &mut ExpressionKindTracker::from_arena(&global_expressions);

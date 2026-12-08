@@ -76,6 +76,9 @@ fn init_logger() {
             // of these default filters.
             env_logger::builder()
                 .filter_level(log::LevelFilter::Info)
+                // Millisecond timestamps; see
+                // <https://github.com/gfx-rs/wgpu/issues/9248>.
+                .format_timestamp_millis()
                 .parse_default_env()
                 .init();
         }
@@ -197,7 +200,16 @@ impl SurfaceWrapper {
             // If we timed out or the window is occluded, skip this frame:
             CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => None,
             // If the surface is outdated or suboptimal, reconfigure and retry.
-            CurrentSurfaceTexture::Suboptimal(_) | CurrentSurfaceTexture::Outdated => {
+            CurrentSurfaceTexture::Suboptimal(texture) => {
+                drop(texture);
+                surface.configure(&context.device, self.config());
+                match surface.get_current_texture() {
+                    CurrentSurfaceTexture::Success(frame)
+                    | CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+                    other => panic!("Failed to acquire next surface texture: {other:?}"),
+                }
+            }
+            CurrentSurfaceTexture::Outdated => {
                 surface.configure(&context.device, self.config());
                 match surface.get_current_texture() {
                     CurrentSurfaceTexture::Success(frame)
@@ -281,6 +293,7 @@ impl ExampleContext {
                 required_features: (E::optional_features() & adapter.features())
                     | E::required_features(),
                 required_limits: needed_limits,
+                default_queue: wgpu::QueueDescriptor { label: None },
                 experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 trace: match std::env::var_os("WGPU_TRACE") {
@@ -517,17 +530,6 @@ impl<E: Example> ApplicationHandler<AppAction> for App<E> {
             | WindowEvent::CloseRequested => {
                 event_loop.exit();
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            WindowEvent::KeyboardInput {
-                event:
-                    KeyEvent {
-                        logical_key: Key::Character(s),
-                        ..
-                    },
-                ..
-            } if s == "r" => {
-                println!("{:#?}", context.instance.generate_report());
-            }
             WindowEvent::RedrawRequested => {
                 // Don't render while occluded, this may leak on apple platforms.
                 if self.occluded {
@@ -548,9 +550,12 @@ impl<E: Example> ApplicationHandler<AppAction> for App<E> {
                     if let Some(window) = &self.window {
                         window.pre_present_notify();
                     }
-                    frame.present();
+                    context.queue.present(frame);
                 }
 
+                // Request another redraw to keep the animation loop running.
+                // Examples that only render once (like hello_triangle) omit
+                // this call so the event loop can rest between frames.
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -673,6 +678,7 @@ impl<E: Example + wgpu::WasmNotSendSync> From<ExampleTestParams<E>>
                     format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
 
                 let dst_view = dst_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -688,9 +694,11 @@ impl<E: Example + wgpu::WasmNotSendSync> From<ExampleTestParams<E>>
                     &wgpu::SurfaceConfiguration {
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                         format,
+                        color_space: wgpu::SurfaceColorSpace::Auto,
                         width: params.width,
                         height: params.height,
                         desired_maximum_frame_latency: 2,
+                        // Fifo corresponds to traditional VSync. It's supported everywhere.
                         present_mode: wgpu::PresentMode::Fifo,
                         alpha_mode: wgpu::CompositeAlphaMode::Auto,
                         view_formats: vec![format],
@@ -735,7 +743,7 @@ impl<E: Example + wgpu::WasmNotSendSync> From<ExampleTestParams<E>>
                 ctx.async_poll(wgpu::PollType::wait_indefinitely())
                     .await
                     .unwrap();
-                let bytes = dst_buffer_slice.get_mapped_range().to_vec();
+                let bytes = dst_buffer_slice.get_mapped_range().unwrap().to_vec();
 
                 wgpu_test::image::compare_image_output(
                     dbg!(env!("CARGO_MANIFEST_DIR").to_string() + "/../../" + params.image_path),

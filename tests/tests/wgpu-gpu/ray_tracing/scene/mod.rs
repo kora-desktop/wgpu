@@ -1,6 +1,6 @@
 use std::{iter, mem};
 
-use wgpu_test::{gpu_test, GpuTestConfiguration, TestParameters, TestingContext};
+use wgpu_test::{apply, gpu_test, GpuTestConfiguration, TestParameters, TestingContext};
 
 use wgpu::util::DeviceExt;
 
@@ -64,7 +64,7 @@ fn acceleration_structure_build(ctx: &TestingContext, use_index_buffer: bool) {
     });
 
     for j in 0..max_instances {
-        tlas[j as usize] = Some(wgpu::TlasInstance::new(
+        tlas[j as usize] = Some(wgpu::TlasInstance::from_blas_transformed(
             &blas,
             mesh_gen::affine_to_rows(&Affine3A::from_rotation_translation(
                 Quat::from_rotation_y(45.9_f32.to_radians()),
@@ -74,8 +74,6 @@ fn acceleration_structure_build(ctx: &TestingContext, use_index_buffer: bool) {
                     z: 0.0,
                 },
             )),
-            0,
-            0xff,
         ));
     }
 
@@ -106,7 +104,7 @@ fn acceleration_structure_build(ctx: &TestingContext, use_index_buffer: bool) {
         .unwrap();
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static ACCELERATION_STRUCTURE_BUILD_NO_INDEX: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -119,7 +117,7 @@ static ACCELERATION_STRUCTURE_BUILD_NO_INDEX: GpuTestConfiguration = GpuTestConf
         acceleration_structure_build(&ctx, false);
     });
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static ACCELERATION_STRUCTURE_BUILD_WITH_INDEX: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()

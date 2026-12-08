@@ -13,7 +13,8 @@ use std::num::NonZeroU64;
 
 use wgpu::util::DeviceExt as _;
 use wgpu_test::{
-    gpu_test, valid, GpuTestConfiguration, GpuTestInitializer, TestParameters, TestingContext,
+    apply, gpu_test, valid, FailureCase, GpuTestConfiguration, GpuTestInitializer, TestParameters,
+    TestingContext,
 };
 
 pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
@@ -47,9 +48,14 @@ fn fs_main() -> @location(0) vec4<f32> {
     return vec4<f32>(1.0, 0.0, 1.0, 1.0);
 }";
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static RENDER_PASS_RESOURCE_OWNERSHIP: GpuTestConfiguration = GpuTestConfiguration::new()
-    .parameters(TestParameters::default().test_features_limits())
+    .parameters(
+        TestParameters::default()
+            .test_features_limits()
+            // https://github.com/gfx-rs/wgpu/issues/9187
+            .expect_fail(FailureCase::kosmic_krisp().panic("assertion failed: floats[0] >= 2.0")),
+    )
     .run_async(render_pass_resource_ownership);
 
 async fn render_pass_resource_ownership(ctx: TestingContext) {
@@ -122,7 +128,7 @@ async fn render_pass_resource_ownership(ctx: TestingContext) {
     assert_render_pass_executed_normally(encoder, gpu_buffer, cpu_buffer, buffer_size, ctx).await;
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static RENDER_PASS_QUERY_SET_OWNERSHIP_PIPELINE_STATISTICS: GpuTestConfiguration =
     GpuTestConfiguration::new()
         .parameters(
@@ -194,7 +200,7 @@ async fn render_pass_query_set_ownership_pipeline_statistics(ctx: TestingContext
     assert_render_pass_executed_normally(encoder, gpu_buffer, cpu_buffer, buffer_size, ctx).await;
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static RENDER_PASS_QUERY_SET_OWNERSHIP_TIMESTAMPS: GpuTestConfiguration =
     GpuTestConfiguration::new()
         .parameters(TestParameters::default().test_features_limits().features(
@@ -273,7 +279,7 @@ async fn render_pass_query_set_ownership_timestamps(ctx: TestingContext) {
     assert_render_pass_executed_normally(encoder, gpu_buffer, cpu_buffer, buffer_size, ctx).await;
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static RENDER_PASS_KEEP_ENCODER_ALIVE: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -351,7 +357,7 @@ async fn assert_render_pass_executed_normally(
         .await
         .unwrap();
 
-    let data = cpu_buffer.slice(..).get_mapped_range();
+    let data = cpu_buffer.slice(..).get_mapped_range().unwrap();
 
     let floats: &[f32] = bytemuck::cast_slice(&data);
     assert!(floats[0] >= 2.0);
@@ -484,6 +490,7 @@ fn resource_setup(ctx: &TestingContext) -> ResourceSetup {
         format: target_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[target_format],
+        texture_binding_view_dimension: None,
     };
     let target_tex = ctx.device.create_texture(&target_desc);
     let target_tex_resolve = ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -520,11 +527,11 @@ fn resource_setup(ctx: &TestingContext) -> ResourceSetup {
                 module: &sm,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: 4,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &wgpu::vertex_attr_array![0 => Uint32],
-                }],
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &sm,

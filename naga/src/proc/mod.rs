@@ -14,7 +14,8 @@ mod type_methods;
 mod typifier;
 
 pub use constant_evaluator::{
-    ConstantEvaluator, ConstantEvaluatorError, ExpressionKind, ExpressionKindTracker,
+    check_bitfield_range, ConstantEvaluator, ConstantEvaluatorError, ExpressionKind,
+    ExpressionKindTracker,
 };
 pub use emitter::Emitter;
 pub use index::{BoundsCheckPolicies, BoundsCheckPolicy, IndexableLength, IndexableLengthError};
@@ -30,6 +31,48 @@ pub use type_methods::{
 pub use typifier::{compare_types, ResolveContext, ResolveError, TypeResolution};
 
 use crate::non_max_u32::NonMaxU32;
+
+/// Returns `true` if `predicate` returns `true` for any statement in `block`,
+/// including statements nested inside `Block`, `If`, `Loop` and `Switch`
+/// statements.
+///
+/// Does not traverse into the bodies of the functions called by `block`, so
+/// callers that care about a whole module must visit every function and entry
+/// point themselves.
+pub fn any_statement(
+    block: &crate::Block,
+    predicate: &mut impl FnMut(&crate::Statement) -> bool,
+) -> bool {
+    use crate::Statement as S;
+
+    for stmt in block.iter() {
+        if predicate(stmt) {
+            return true;
+        }
+        let nested = match *stmt {
+            S::Block(ref body) => any_statement(body, predicate),
+            S::If {
+                ref accept,
+                ref reject,
+                ..
+            } => any_statement(accept, predicate) || any_statement(reject, predicate),
+            S::Loop {
+                ref body,
+                ref continuing,
+                ..
+            } => any_statement(body, predicate) || any_statement(continuing, predicate),
+            S::Switch { ref cases, .. } => cases
+                .iter()
+                .any(|case| any_statement(&case.body, predicate)),
+            _ => false,
+        };
+        if nested {
+            return true;
+        }
+    }
+
+    false
+}
 
 impl From<super::StorageFormat> for super::Scalar {
     fn from(format: super::StorageFormat) -> Self {
@@ -90,6 +133,8 @@ pub enum HashableLiteral {
     F64(u64),
     F32(u32),
     F16(u16),
+    U16(u16),
+    I16(i16),
     U32(u32),
     I32(i32),
     U64(u64),
@@ -105,6 +150,8 @@ impl From<crate::Literal> for HashableLiteral {
             crate::Literal::F64(v) => Self::F64(v.to_bits()),
             crate::Literal::F32(v) => Self::F32(v.to_bits()),
             crate::Literal::F16(v) => Self::F16(v.to_bits()),
+            crate::Literal::U16(v) => Self::U16(v),
+            crate::Literal::I16(v) => Self::I16(v),
             crate::Literal::U32(v) => Self::U32(v),
             crate::Literal::I32(v) => Self::I32(v),
             crate::Literal::U64(v) => Self::U64(v),
@@ -124,6 +171,8 @@ impl crate::Literal {
             (value, crate::ScalarKind::Float, 2) => {
                 Some(Self::F16(half::f16::from_f32_const(value as _)))
             }
+            (value, crate::ScalarKind::Uint, 2) => Some(Self::U16(value as _)),
+            (value, crate::ScalarKind::Sint, 2) => Some(Self::I16(value as _)),
             (value, crate::ScalarKind::Uint, 4) => Some(Self::U32(value as _)),
             (value, crate::ScalarKind::Sint, 4) => Some(Self::I32(value as _)),
             (value, crate::ScalarKind::Uint, 8) => Some(Self::U64(value as _)),
@@ -151,6 +200,7 @@ impl crate::Literal {
             (crate::ScalarKind::Float, 2) => Some(Self::F16(half::f16::from_f32_const(-1.0))),
             (crate::ScalarKind::Sint, 8) => Some(Self::I64(-1)),
             (crate::ScalarKind::Sint, 4) => Some(Self::I32(-1)),
+            (crate::ScalarKind::Sint, 2) => Some(Self::I16(-1)),
             (crate::ScalarKind::AbstractInt, 8) => Some(Self::AbstractInt(-1)),
             _ => None,
         }
@@ -160,7 +210,7 @@ impl crate::Literal {
         match *self {
             Self::F64(_) | Self::I64(_) | Self::U64(_) => 8,
             Self::F32(_) | Self::U32(_) | Self::I32(_) => 4,
-            Self::F16(_) => 2,
+            Self::F16(_) | Self::U16(_) | Self::I16(_) => 2,
             Self::Bool(_) => crate::BOOL_WIDTH,
             Self::AbstractInt(_) | Self::AbstractFloat(_) => crate::ABSTRACT_WIDTH,
         }
@@ -170,6 +220,8 @@ impl crate::Literal {
             Self::F64(_) => crate::Scalar::F64,
             Self::F32(_) => crate::Scalar::F32,
             Self::F16(_) => crate::Scalar::F16,
+            Self::U16(_) => crate::Scalar::U16,
+            Self::I16(_) => crate::Scalar::I16,
             Self::U32(_) => crate::Scalar::U32,
             Self::I32(_) => crate::Scalar::I32,
             Self::U64(_) => crate::Scalar::U64,
@@ -192,6 +244,8 @@ impl TryFrom<crate::Literal> for u32 {
 
     fn try_from(value: crate::Literal) -> Result<Self, Self::Error> {
         match value {
+            crate::Literal::U16(value) => Ok(value as u32),
+            crate::Literal::I16(value) => value.try_into().map_err(|_| ConstValueError::Negative),
             crate::Literal::U32(value) => Ok(value),
             crate::Literal::I32(value) => value.try_into().map_err(|_| ConstValueError::Negative),
             _ => Err(ConstValueError::InvalidType),
@@ -380,10 +434,8 @@ impl crate::Function {
                 crate::Expression::Access { base, .. } => base,
                 crate::Expression::AccessIndex { base, .. } => base,
                 crate::Expression::GlobalVariable(handle) => return Some(handle),
-                crate::Expression::LocalVariable(_) => return None,
-                crate::Expression::FunctionArgument(_) => return None,
-                // There are no other expressions that produce pointer values.
-                _ => unreachable!(),
+                // Other expressions are not on this path to a global.
+                _ => return None,
             }
         }
     }
@@ -478,7 +530,7 @@ impl From<core::convert::Infallible> for ConstValueError {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct GlobalCtx<'a> {
     pub types: &'a crate::UniqueArena<crate::Type>,
     pub constants: &'a crate::Arena<crate::Constant>,
@@ -675,24 +727,6 @@ pub fn flatten_compose<'arenas>(
         .flat_map(move |component| flatten_compose(component, is_vector, expressions))
         .flat_map(move |component| flatten_splat(component, is_vector, expressions))
         .take(size)
-}
-
-impl super::ShaderStage {
-    pub const fn compute_like(self) -> bool {
-        match self {
-            Self::Vertex | Self::Fragment => false,
-            Self::Compute | Self::Task | Self::Mesh => true,
-            Self::RayGeneration | Self::AnyHit | Self::ClosestHit | Self::Miss => false,
-        }
-    }
-
-    /// Mesh or task shader
-    pub const fn mesh_like(self) -> bool {
-        match self {
-            Self::Task | Self::Mesh => true,
-            _ => false,
-        }
-    }
 }
 
 #[test]
@@ -939,15 +973,109 @@ impl crate::Module {
                 }
             }
         }
-        if self
-            .global_variables
+
+        self.global_variables
             .iter()
             .any(|gv| gv.1.space == crate::AddressSpace::TaskPayload)
+    }
+
+    /// Whether this module uses ray tracing invocation reordering: either the
+    /// [`HitObject`] type, or a [`ReorderThread`] statement.
+    ///
+    /// [`HitObject`]: crate::TypeInner::HitObject
+    /// [`ReorderThread`]: crate::RayPipelineFunction::ReorderThread
+    pub fn uses_invocation_reorder(&self) -> bool {
+        if self
+            .types
+            .iter()
+            .any(|(_, ty)| matches!(ty.inner, crate::TypeInner::HitObject))
         {
             return true;
         }
-        false
+
+        // Every other reordering operation takes a hit object, so the type
+        // check above already covers it.
+        let functions = self.functions.iter().map(|(_, f)| f);
+        let entry_points = self.entry_points.iter().map(|ep| &ep.function);
+        functions.chain(entry_points).any(|func| {
+            any_statement(&func.body, &mut |stmt| {
+                matches!(
+                    *stmt,
+                    crate::Statement::RayPipelineFunction(
+                        crate::RayPipelineFunction::ReorderThread { .. },
+                    )
+                )
+            })
+        })
     }
+
+    /// Returns `true` if any function or entry point in the module uses
+    /// [`Statement::DebugPrintf`].
+    ///
+    /// [`Statement::DebugPrintf`]: crate::Statement::DebugPrintf
+    pub fn uses_debug_printf(&self) -> bool {
+        let functions = self.functions.iter().map(|(_, f)| f);
+        let entry_points = self.entry_points.iter().map(|ep| &ep.function);
+        functions.chain(entry_points).any(|func| {
+            any_statement(&func.body, &mut |stmt| {
+                matches!(*stmt, crate::Statement::DebugPrintf { .. })
+            })
+        })
+    }
+
+    pub fn uses_ray_tracing(&self, ep_index: Option<usize>) -> RayTracingUses {
+        let mut uses = RayTracingUses::default();
+        // Whether this uses ray tracing (unknown whether the usage is pipelines or ray queries).
+        let mut uses_ray_tracing = self.special_types.ray_desc.is_some();
+
+        // NOTE: `ray_intersection` alone does not imply ray queries: it is also
+        // the result type of `hitObjectGetIntersection`, which is a ray tracing
+        // pipeline feature. Modules that really use ray queries are caught by
+        // the `RayQuery` type below, or by the per-entry-point check further on.
+
+        for (_, &crate::Type { ref inner, .. }) in self.types.iter() {
+            // Backends do not know whether these have vertex return - that is done by us
+            match *inner {
+                crate::TypeInner::AccelerationStructure { .. } => {
+                    uses_ray_tracing = true;
+                }
+                crate::TypeInner::RayQuery { .. } => uses.queries = true,
+                // Hit objects are only available in ray tracing pipelines.
+                crate::TypeInner::HitObject => uses.pipelines = true,
+                _ => {}
+            }
+        }
+
+        for (index, ep) in self.entry_points.iter().enumerate() {
+            if ep_index.is_some() && ep_index != Some(index) {
+                continue;
+            }
+
+            // if we have a ray tracing pipeline shader we are definitely using
+            // pipelines, otherwise, if we have a ray tracing type, we might
+            // be using it in the shader (which would require ray queries),
+            // so we should use queries.
+            if matches!(
+                ep.stage,
+                crate::ShaderStage::RayGeneration
+                    | crate::ShaderStage::AnyHit
+                    | crate::ShaderStage::ClosestHit
+                    | crate::ShaderStage::Miss
+            ) {
+                uses.pipelines = true;
+            } else {
+                uses.queries |= uses_ray_tracing;
+            }
+        }
+
+        uses
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+pub struct RayTracingUses {
+    pub pipelines: bool,
+    pub queries: bool,
 }
 
 impl crate::MeshOutputTopology {
@@ -963,5 +1091,64 @@ impl crate::MeshOutputTopology {
 impl crate::AddressSpace {
     pub const fn is_workgroup_like(self) -> bool {
         matches!(self, Self::WorkGroup | Self::TaskPayload)
+    }
+}
+
+impl TryFrom<crate::ScalarKind> for nt::glsl::GlslScalarKind {
+    type Error = ();
+
+    fn try_from(value: crate::ScalarKind) -> Result<Self, Self::Error> {
+        Ok(match value {
+            crate::ScalarKind::Sint => nt::glsl::GlslScalarKind::Sint,
+            crate::ScalarKind::Uint => nt::glsl::GlslScalarKind::Uint,
+            crate::ScalarKind::Float => nt::glsl::GlslScalarKind::Float,
+            _ => return Err(()),
+        })
+    }
+}
+
+impl From<crate::VectorSize> for nt::glsl::GlslVectorSize {
+    fn from(val: crate::VectorSize) -> Self {
+        match val {
+            crate::VectorSize::Bi => nt::glsl::GlslVectorSize::Bi,
+            crate::VectorSize::Tri => nt::glsl::GlslVectorSize::Tri,
+            crate::VectorSize::Quad => nt::glsl::GlslVectorSize::Quad,
+        }
+    }
+}
+
+impl TryFrom<crate::Scalar> for nt::glsl::GlslScalar {
+    type Error = ();
+
+    fn try_from(value: crate::Scalar) -> Result<Self, Self::Error> {
+        Ok(nt::glsl::GlslScalar {
+            kind: value.kind.try_into()?,
+            width: value.width,
+        })
+    }
+}
+
+impl TryFrom<&crate::TypeInner> for nt::glsl::GlslUniformType {
+    type Error = ();
+    fn try_from(value: &crate::TypeInner) -> Result<Self, Self::Error> {
+        match *value {
+            crate::TypeInner::Scalar(scalar) => {
+                Ok(nt::glsl::GlslUniformType::Scalar(scalar.try_into()?))
+            }
+            crate::TypeInner::Vector { size, scalar } => Ok(nt::glsl::GlslUniformType::Vector {
+                size: size.into(),
+                scalar: scalar.try_into()?,
+            }),
+            crate::TypeInner::Matrix {
+                columns,
+                rows,
+                scalar,
+            } => Ok(nt::glsl::GlslUniformType::Matrix {
+                columns: columns.into(),
+                rows: rows.into(),
+                scalar: scalar.try_into()?,
+            }),
+            _ => Err(()),
+        }
     }
 }

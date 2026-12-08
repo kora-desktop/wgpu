@@ -2,8 +2,8 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::num::NonZeroU64;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use deno_core::cppgc::{make_cppgc_object, SameObject};
 use deno_core::op2;
@@ -12,8 +12,9 @@ use deno_core::webidl::WebIdlInterfaceConverter;
 use deno_core::GarbageCollected;
 use deno_error::JsErrorBox;
 use wgpu_core::binding_model::BindingResource;
+use wgpu_core::error::EmptyErrorScopeStack;
 use wgpu_core::pipeline::ProgrammableStageDescriptor;
-use wgpu_types::BindingType;
+use wgpu_core::resource::Labeled;
 
 use super::bind_group::GPUBindGroup;
 use super::bind_group::GPUBindingResource;
@@ -27,14 +28,15 @@ use super::texture::GPUTexture;
 use crate::adapter::GPUAdapterInfo;
 use crate::adapter::GPUSupportedFeatures;
 use crate::adapter::GPUSupportedLimits;
+use crate::buffer::BufferMapState;
 use crate::command_encoder::GPUCommandEncoder;
-use crate::error::{fmt_err, make_pipeline_error};
-use crate::error::{GPUError, GPUGenericError, GPUPipelineErrorReason};
+use crate::error::{fmt_err, make_pipeline_error, GPUError};
+use crate::error::{GPUGenericError, GPUPipelineErrorReason};
 use crate::query_set::GPUQuerySet;
 use crate::render_bundle::GPURenderBundleEncoder;
 use crate::render_pipeline::GPURenderPipeline;
 use crate::shader::GPUCompilationInfo;
-use crate::Instance;
+use crate::webidl::GPUTextureUsageFlags;
 
 /// External memory associated with device and queue, to encourage V8 to garbage
 /// collect devices promptly. This seems to be particularly important when
@@ -43,11 +45,8 @@ use crate::Instance;
 pub(crate) const DEVICE_EXTERNAL_MEMORY_SIZE: i64 = 1 << 24; // 16 MB
 
 pub struct GPUDevice {
-  pub instance: Instance,
-  pub id: wgpu_core::id::DeviceId,
-  pub adapter: wgpu_core::id::AdapterId,
-
-  pub label: String,
+  pub wgpu_device: Arc<wgpu_core::device::Device>,
+  pub wgpu_adapter: Arc<wgpu_core::instance::Adapter>,
 
   pub features: SameObject<GPUSupportedFeatures>,
   pub limits: SameObject<GPUSupportedLimits>,
@@ -62,9 +61,19 @@ pub struct GPUDevice {
   pub(crate) weak: std::sync::OnceLock<v8::Weak<v8::Object>>,
 }
 
-impl Drop for GPUDevice {
-  fn drop(&mut self) {
-    self.instance.device_drop(self.id);
+impl GPUDevice {
+  /// <https://www.w3.org/TR/webgpu/#abstract-opdef-validate-texture-format-required-features>
+  fn validate_texture_format_required_feature(
+    &self,
+    format: wgpu_types::TextureFormat,
+  ) -> Result<(), JsErrorBox> {
+    self
+      .wgpu_device
+      .require_features(format.required_features())
+      .map_err(|err| {
+        let err = fmt_err(&err);
+        JsErrorBox::type_error(err)
+      })
   }
 }
 
@@ -90,7 +99,7 @@ impl GPUDevice {
   #[getter]
   #[string]
   fn label(&self) -> String {
-    self.label.clone()
+    self.wgpu_device.label().to_string()
   }
   #[setter]
   #[string]
@@ -102,8 +111,8 @@ impl GPUDevice {
   #[global]
   fn features(&self, scope: &mut v8::HandleScope) -> v8::Global<v8::Object> {
     self.features.get(scope, |scope| {
-      let features = self.instance.device_features(self.id);
-      GPUSupportedFeatures::new(scope, features)
+      let features = self.wgpu_device.features();
+      GPUSupportedFeatures::new(scope, *features)
     })
   }
 
@@ -111,8 +120,8 @@ impl GPUDevice {
   #[global]
   fn limits(&self, scope: &mut v8::HandleScope) -> v8::Global<v8::Object> {
     self.limits.get(scope, |_| {
-      let limits = self.instance.device_limits(self.id);
-      GPUSupportedLimits(limits)
+      let limits = self.wgpu_device.limits();
+      GPUSupportedLimits(limits.clone())
     })
   }
 
@@ -123,7 +132,7 @@ impl GPUDevice {
     scope: &mut v8::HandleScope,
   ) -> v8::Global<v8::Object> {
     self.adapter_info.get(scope, |_| {
-      let info = self.instance.adapter_get_info(self.adapter);
+      let info = self.wgpu_adapter.get_info();
 
       GPUAdapterInfo { info }
     })
@@ -138,18 +147,19 @@ impl GPUDevice {
   #[fast]
   #[undefined]
   fn destroy(&self) {
-    self.instance.device_destroy(self.id);
-    self
-      .error_handler
-      .push_error(Some(GPUError::Lost(GPUDeviceLostReason::Destroyed)));
+    self.wgpu_device.destroy();
+    // Poll the device to encourage it to process any pending operations
+    // and release resources associated with the destroyed device (and thus calling lost closure).
+    let _ = self.wgpu_device.poll(wgpu_types::PollType::Poll);
   }
 
+  #[reentrant]
   #[required(1)]
-  #[cppgc]
-  fn create_buffer(
+  fn create_buffer<'a>(
     &self,
+    scope: &mut v8::HandleScope<'a>,
     #[webidl] descriptor: super::buffer::GPUBufferDescriptor,
-  ) -> Result<GPUBuffer, JsErrorBox> {
+  ) -> Result<v8::Local<'a, v8::Object>, JsErrorBox> {
     // wgpu-core would also check this, but it needs to be reported via a JS
     // error, not a validation error. (WebGPU specifies this check on the
     // content timeline.)
@@ -166,11 +176,10 @@ impl GPUDevice {
       ));
     }
 
-    // Validation of the usage needs to happen on the device timeline, so
-    // don't raise an error immediately if it isn't valid. wgpu will
-    // reject `BufferUsages::empty()`.
-    let usage = wgpu_types::BufferUsages::from_bits(descriptor.usage)
-      .unwrap_or(wgpu_types::BufferUsages::empty());
+    let usage = wgpu_types::BufferUsages::from_internal_flags(
+      wgpu_types::BufferUsagesWebGPU::from_bits_retain(descriptor.usage),
+      wgpu_types::BufferUsagesWGPU::empty(),
+    );
 
     let wgpu_descriptor = wgpu_core::resource::BufferDescriptor {
       label: crate::transform_label(descriptor.label.clone()),
@@ -179,78 +188,157 @@ impl GPUDevice {
       mapped_at_creation: descriptor.mapped_at_creation,
     };
 
-    let (id, err) =
-      self
-        .instance
-        .device_create_buffer(self.id, &wgpu_descriptor, None);
+    let wgpu_buffer = self.wgpu_device.create_buffer(&wgpu_descriptor);
 
-    self.error_handler.push_error(err);
-
-    Ok(GPUBuffer {
-      instance: self.instance.clone(),
-      error_handler: self.error_handler.clone(),
-      id,
-      device: self.id,
-      label: descriptor.label,
-      size: descriptor.size,
+    let gpu_buffer = GPUBuffer {
+      wgpu_device: self.wgpu_device.clone(),
       usage: descriptor.usage,
       map_state: RefCell::new(if descriptor.mapped_at_creation {
-        "mapped"
+        BufferMapState::Mapped {
+          mode: wgpu_types::MapMode::Write,
+          range: 0..descriptor.size,
+          views: vec![],
+        }
       } else {
-        "unmapped"
+        BufferMapState::Unmapped
       }),
-      map_mode: RefCell::new(if descriptor.mapped_at_creation {
-        Some(wgpu_core::device::HostMap::Write)
-      } else {
-        None
-      }),
-      mapped_js_buffers: RefCell::new(vec![]),
+      data: RefCell::new(
+        if descriptor.size <= self.wgpu_device.limits().max_buffer_size
+          && (usage.contains(wgpu_types::BufferUsages::MAP_WRITE)
+            || usage.contains(wgpu_types::BufferUsages::MAP_READ)
+            || descriptor.mapped_at_creation
+            || descriptor.size < self.wgpu_device.limits().max_buffer_size)
+        {
+          fn try_zeroed_vec(n: usize) -> Option<Vec<u8>> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(n).ok()?;
+            v.resize(n, 0);
+            Some(v)
+          }
+          try_zeroed_vec(descriptor.size as usize)
+        } else {
+          None
+        },
+      ),
+      wgpu_buffer,
+      weak: std::sync::OnceLock::new(),
+    };
+
+    let external_memory_size = (if gpu_buffer.data.borrow().is_some() {
+      descriptor.size
+    } else {
+      0
     })
+    .saturating_add(if gpu_buffer.wgpu_buffer.check_is_valid().is_ok() {
+      descriptor.size
+    } else {
+      0
+    })
+    .min(i64::MAX as u64) as i64;
+
+    scope.adjust_amount_of_external_allocated_memory(external_memory_size);
+
+    let obj = make_cppgc_object(scope, gpu_buffer);
+
+    let finalizer = v8::Weak::with_finalizer(
+      scope,
+      obj,
+      Box::new(move |isolate: &mut v8::Isolate| {
+        isolate
+          .adjust_amount_of_external_allocated_memory(-external_memory_size);
+      }),
+    );
+
+    deno_core::cppgc::try_unwrap_cppgc_object::<GPUBuffer>(scope, obj.into())
+      .unwrap()
+      .weak
+      .set(finalizer)
+      .unwrap();
+
+    Ok(obj)
   }
 
+  #[reentrant]
   #[required(1)]
-  #[cppgc]
-  fn create_texture(
+  fn create_texture<'a>(
     &self,
+    scope: &mut v8::HandleScope<'a>,
     #[webidl] descriptor: super::texture::GPUTextureDescriptor,
-  ) -> Result<GPUTexture, JsErrorBox> {
-    let wgpu_descriptor = wgpu_core::resource::TextureDescriptor {
+  ) -> Result<v8::Local<'a, v8::Object>, JsErrorBox> {
+    // Validation of the usage needs to happen on the device timeline, so
+    // don't raise an error immediately if it isn't valid. wgpu will
+    // reject `TextureUsages::empty()`.
+    let usage = wgpu_types::TextureUsages::from_bits(descriptor.usage)
+      .unwrap_or(wgpu_types::TextureUsages::empty());
+
+    let wgpu_descriptor = wgpu_types::TextureDescriptor {
       label: crate::transform_label(descriptor.label.clone()),
       size: descriptor.size.into(),
       mip_level_count: descriptor.mip_level_count,
       sample_count: descriptor.sample_count,
       dimension: descriptor.dimension.clone().into(),
-      format: descriptor.format.clone().into(),
-      usage: descriptor.usage.into(),
+      format: descriptor.format.into(),
+      usage,
       view_formats: descriptor
         .view_formats
         .into_iter()
         .map(Into::into)
-        .collect(),
+        .collect::<Vec<_>>(),
+      texture_binding_view_dimension: descriptor
+        .texture_binding_view_dimension
+        .map(Into::into),
     };
 
-    let (id, err) =
-      self
-        .instance
-        .device_create_texture(self.id, &wgpu_descriptor, None);
+    // 2. ? Validate texture format required features of descriptor.format with this.[[device]].
+    self.validate_texture_format_required_feature(wgpu_descriptor.format)?;
 
-    self.error_handler.push_error(err);
+    // 3. Validate texture format required features of each element of descriptor.viewFormats with this.[[device]].
+    for format in &wgpu_descriptor.view_formats {
+      self.validate_texture_format_required_feature(*format)?;
+    }
 
-    Ok(GPUTexture {
-      instance: self.instance.clone(),
-      error_handler: self.error_handler.clone(),
-      id,
-      default_view_id: Default::default(),
-      label: descriptor.label,
-      size: wgpu_descriptor.size,
-      mip_level_count: wgpu_descriptor.mip_level_count,
-      sample_count: wgpu_descriptor.sample_count,
+    let wgpu_texture = self.wgpu_device.create_texture(&wgpu_descriptor);
+
+    let external_memory_size = if wgpu_texture.check_valid().is_ok() {
+      wgpu_descriptor
+        .theoretical_memory_footprint()
+        .min(i64::MAX as u64) as i64
+    } else {
+      0
+    };
+
+    let gpu_texture = GPUTexture {
+      wgpu_texture,
+      default_view: Default::default(),
       dimension: descriptor.dimension,
       format: descriptor.format,
-      usage: descriptor.usage,
-    })
+      usage: GPUTextureUsageFlags(usage),
+      weak: std::sync::OnceLock::new(),
+    };
+
+    scope.adjust_amount_of_external_allocated_memory(external_memory_size);
+
+    let obj = make_cppgc_object(scope, gpu_texture);
+
+    let finalizer = v8::Weak::with_finalizer(
+      scope,
+      obj,
+      Box::new(move |isolate: &mut v8::Isolate| {
+        isolate
+          .adjust_amount_of_external_allocated_memory(-external_memory_size);
+      }),
+    );
+
+    deno_core::cppgc::try_unwrap_cppgc_object::<GPUTexture>(scope, obj.into())
+      .unwrap()
+      .weak
+      .set(finalizer)
+      .unwrap();
+
+    Ok(obj)
   }
 
+  #[reentrant]
   #[cppgc]
   fn create_sampler(
     &self,
@@ -273,20 +361,12 @@ impl GPUDevice {
       border_color: None,
     };
 
-    let (id, err) =
-      self
-        .instance
-        .device_create_sampler(self.id, &wgpu_descriptor, None);
+    let wgpu_sampler = self.wgpu_device.create_sampler(&wgpu_descriptor);
 
-    self.error_handler.push_error(err);
-
-    Ok(GPUSampler {
-      instance: self.instance.clone(),
-      id,
-      label: descriptor.label,
-    })
+    Ok(GPUSampler { wgpu_sampler })
   }
 
+  #[reentrant]
   #[required(1)]
   #[cppgc]
   fn create_bind_group_layout(
@@ -294,80 +374,20 @@ impl GPUDevice {
     #[webidl]
     descriptor: super::bind_group_layout::GPUBindGroupLayoutDescriptor,
   ) -> Result<GPUBindGroupLayout, JsErrorBox> {
-    let mut entries = Vec::with_capacity(descriptor.entries.len());
-
-    for entry in descriptor.entries {
-      let n_entries = [
-        entry.buffer.is_some(),
-        entry.sampler.is_some(),
-        entry.texture.is_some(),
-        entry.storage_texture.is_some(),
-        entry.external_texture.is_some(),
-      ]
-      .into_iter()
-      .filter(|t| *t)
-      .count();
-
-      if n_entries != 1 {
-        return Err(JsErrorBox::type_error(
-          "Only one of 'buffer', 'sampler', 'texture' and 'storageTexture' may be specified",
-        ));
-      }
-
-      let ty = if let Some(buffer) = entry.buffer {
-        BindingType::Buffer {
-          ty: buffer.r#type.into(),
-          has_dynamic_offset: buffer.has_dynamic_offset,
-          min_binding_size: NonZeroU64::new(buffer.min_binding_size),
-        }
-      } else if let Some(sampler) = entry.sampler {
-        BindingType::Sampler(sampler.r#type.into())
-      } else if let Some(texture) = entry.texture {
-        BindingType::Texture {
-          sample_type: texture.sample_type.into(),
-          view_dimension: texture.view_dimension.into(),
-          multisampled: texture.multisampled,
-        }
-      } else if let Some(storage_texture) = entry.storage_texture {
-        BindingType::StorageTexture {
-          access: storage_texture.access.into(),
-          format: storage_texture.format.into(),
-          view_dimension: storage_texture.view_dimension.into(),
-        }
-      } else if entry.external_texture.is_some() {
-        BindingType::ExternalTexture
-      } else {
-        unreachable!()
-      };
-
-      entries.push(wgpu_types::BindGroupLayoutEntry {
-        binding: entry.binding,
-        visibility: entry.visibility.into(),
-        ty,
-        count: None, // native-only
-      });
-    }
-
     let wgpu_descriptor = wgpu_core::binding_model::BindGroupLayoutDescriptor {
       label: crate::transform_label(descriptor.label.clone()),
-      entries: Cow::Owned(entries),
+      entries: Cow::Borrowed(&descriptor.entries),
     };
 
-    let (id, err) = self.instance.device_create_bind_group_layout(
-      self.id,
-      &wgpu_descriptor,
-      None,
-    );
-
-    self.error_handler.push_error(err);
+    let wgpu_bind_group_layout =
+      self.wgpu_device.create_bind_group_layout(&wgpu_descriptor);
 
     Ok(GPUBindGroupLayout {
-      instance: self.instance.clone(),
-      id,
-      label: descriptor.label,
+      wgpu_bind_group_layout,
     })
   }
 
+  #[reentrant]
   #[required(1)]
   #[cppgc]
   fn create_pipeline_layout(
@@ -378,33 +398,27 @@ impl GPUDevice {
       .bind_group_layouts
       .into_iter()
       .map(|bind_group_layout| {
-        bind_group_layout
-          .into_option()
-          .map(|bind_group_layout| bind_group_layout.id)
+        bind_group_layout.into_option().map(|bind_group_layout| {
+          bind_group_layout.wgpu_bind_group_layout.clone()
+        })
       })
       .collect();
 
     let wgpu_descriptor = wgpu_core::binding_model::PipelineLayoutDescriptor {
       label: crate::transform_label(descriptor.label.clone()),
       bind_group_layouts: Cow::Owned(bind_group_layouts),
-      immediate_size: 0,
+      immediate_size: descriptor.immediate_size,
     };
 
-    let (id, err) = self.instance.device_create_pipeline_layout(
-      self.id,
-      &wgpu_descriptor,
-      None,
-    );
-
-    self.error_handler.push_error(err);
+    let wgpu_pipeline_layout =
+      self.wgpu_device.create_pipeline_layout(&wgpu_descriptor);
 
     GPUPipelineLayout {
-      instance: self.instance.clone(),
-      id,
-      label: descriptor.label,
+      wgpu_pipeline_layout,
     }
   }
 
+  #[reentrant]
   #[required(1)]
   #[cppgc]
   fn create_bind_group(
@@ -418,30 +432,32 @@ impl GPUDevice {
         binding: entry.binding,
         resource: match entry.resource {
           GPUBindingResource::Sampler(sampler) => {
-            BindingResource::Sampler(sampler.id)
+            BindingResource::Sampler(sampler.wgpu_sampler.clone())
           }
           GPUBindingResource::Texture(texture) => {
-            BindingResource::TextureView(texture.default_view_id())
+            BindingResource::TextureView(texture.default_view())
           }
           GPUBindingResource::TextureView(texture_view) => {
-            BindingResource::TextureView(texture_view.id)
+            BindingResource::TextureView(texture_view.wgpu_texture_view.clone())
           }
           GPUBindingResource::Buffer(buffer) => {
             BindingResource::Buffer(wgpu_core::binding_model::BufferBinding {
-              buffer: buffer.id,
+              buffer: buffer.wgpu_buffer.clone(),
               offset: 0,
-              size: Some(buffer.size),
+              size: Some(buffer.wgpu_buffer.size()),
             })
           }
           GPUBindingResource::BufferBinding(buffer_binding) => {
             BindingResource::Buffer(wgpu_core::binding_model::BufferBinding {
-              buffer: buffer_binding.buffer.id,
+              buffer: buffer_binding.buffer.wgpu_buffer.clone(),
               offset: buffer_binding.offset,
               size: buffer_binding.size,
             })
           }
           GPUBindingResource::ExternalTexture(external_texture) => {
-            BindingResource::ExternalTexture(external_texture.id)
+            BindingResource::ExternalTexture(
+              external_texture.wgpu_external_texture.clone(),
+            )
           }
         },
       })
@@ -449,24 +465,16 @@ impl GPUDevice {
 
     let wgpu_descriptor = wgpu_core::binding_model::BindGroupDescriptor {
       label: crate::transform_label(descriptor.label.clone()),
-      layout: descriptor.layout.id,
+      layout: descriptor.layout.wgpu_bind_group_layout.clone(),
       entries: Cow::Owned(entries),
     };
 
-    let (id, err) =
-      self
-        .instance
-        .device_create_bind_group(self.id, &wgpu_descriptor, None);
+    let wgpu_bind_group = self.wgpu_device.create_bind_group(&wgpu_descriptor);
 
-    self.error_handler.push_error(err);
-
-    GPUBindGroup {
-      instance: self.instance.clone(),
-      id,
-      label: descriptor.label,
-    }
+    GPUBindGroup { wgpu_bind_group }
   }
 
+  #[reentrant]
   #[required(1)]
   #[cppgc]
   fn create_shader_module(
@@ -479,52 +487,61 @@ impl GPUDevice {
       runtime_checks: wgpu_types::ShaderRuntimeChecks::default(),
     };
 
-    let (id, err) = self.instance.device_create_shader_module(
-      self.id,
+    let wgpu_shader_module = self.wgpu_device.create_shader_module(
       &wgpu_descriptor,
       wgpu_core::pipeline::ShaderModuleSource::Wgsl(Cow::Borrowed(
         &descriptor.code,
       )),
-      None,
     );
 
-    let compilation_info =
-      GPUCompilationInfo::new(scope, err.iter(), &descriptor.code);
+    let compilation_info = GPUCompilationInfo::new(
+      scope,
+      wgpu_shader_module.compilation_info(),
+      &descriptor.code,
+    );
     let compilation_info = make_cppgc_object(scope, compilation_info);
     let compilation_info = v8::Global::new(scope, compilation_info);
-    self.error_handler.push_error(err);
 
     GPUShaderModule {
-      instance: self.instance.clone(),
-      id,
-      label: descriptor.label,
+      wgpu_shader_module,
+
       compilation_info,
     }
   }
 
+  #[reentrant]
   #[required(1)]
   #[cppgc]
   fn create_compute_pipeline(
     &self,
     #[webidl] descriptor: super::compute_pipeline::GPUComputePipelineDescriptor,
   ) -> GPUComputePipeline {
-    let (pipeline, err) = self.new_compute_pipeline(descriptor);
-    self.error_handler.push_error(err);
-    pipeline
+    let wgpu_descriptor = transform_compute_pipeline_descriptor(descriptor);
+    let wgpu_compute_pipeline =
+      self.wgpu_device.create_compute_pipeline(wgpu_descriptor);
+    GPUComputePipeline {
+      wgpu_compute_pipeline,
+    }
   }
 
+  #[reentrant]
   #[required(1)]
   #[cppgc]
   fn create_render_pipeline(
     &self,
     #[webidl] descriptor: super::render_pipeline::GPURenderPipelineDescriptor,
-  ) -> GPURenderPipeline {
-    let (pipeline, err) = self.new_render_pipeline(descriptor);
-    self.error_handler.push_error(err);
-    pipeline
+  ) -> Result<GPURenderPipeline, JsErrorBox> {
+    let wgpu_descriptor =
+      self.transform_render_pipeline_descriptor(descriptor)?;
+    let wgpu_render_pipeline =
+      self.wgpu_device.create_render_pipeline(wgpu_descriptor);
+    Ok(GPURenderPipeline {
+      wgpu_render_pipeline,
+    })
   }
 
   #[async_method(fake)]
+  #[reentrant]
   #[required(1)]
   #[cppgc]
   #[global]
@@ -536,22 +553,33 @@ impl GPUDevice {
     let resolver = v8::PromiseResolver::new(scope).unwrap();
     let promise = resolver.get_promise(scope);
 
-    let (pipeline, err) = self.new_compute_pipeline(descriptor);
-    if let Some(err) = err {
-      let err = make_pipeline_error(
-        scope,
-        GPUPipelineErrorReason::Validation,
-        &fmt_err(&err),
-      );
-      resolver.reject(scope, err.into());
-    } else {
-      let val = make_cppgc_object(scope, pipeline).into();
-      resolver.resolve(scope, val);
+    let wgpu_descriptor = transform_compute_pipeline_descriptor(descriptor);
+    match self
+      .wgpu_device
+      .create_compute_pipeline_or_error(wgpu_descriptor)
+    {
+      Ok(wgpu_compute_pipeline) => {
+        let pipeline = GPUComputePipeline {
+          wgpu_compute_pipeline,
+        };
+        let val = make_cppgc_object(scope, pipeline).into();
+        resolver.resolve(scope, val);
+      }
+      Err(err) => {
+        let err = make_pipeline_error(
+          scope,
+          GPUPipelineErrorReason::Validation,
+          &fmt_err(&err),
+        );
+        resolver.reject(scope, err.into());
+      }
     }
+
     v8::Global::new(scope, promise)
   }
 
   #[async_method(fake)]
+  #[reentrant]
   #[required(1)]
   #[cppgc]
   #[global]
@@ -559,23 +587,34 @@ impl GPUDevice {
     &self,
     scope: &mut v8::HandleScope,
     #[webidl] descriptor: super::render_pipeline::GPURenderPipelineDescriptor,
-  ) -> v8::Global<v8::Promise> {
+  ) -> Result<v8::Global<v8::Promise>, JsErrorBox> {
+    let wgpu_descriptor =
+      self.transform_render_pipeline_descriptor(descriptor)?;
+
     let resolver = v8::PromiseResolver::new(scope).unwrap();
     let promise = resolver.get_promise(scope);
 
-    let (pipeline, err) = self.new_render_pipeline(descriptor);
-    if let Some(err) = err {
-      let err = make_pipeline_error(
-        scope,
-        GPUPipelineErrorReason::Validation,
-        &fmt_err(&err),
-      );
-      resolver.reject(scope, err.into());
-    } else {
-      let val = make_cppgc_object(scope, pipeline).into();
-      resolver.resolve(scope, val);
+    match self
+      .wgpu_device
+      .create_render_pipeline_or_error(wgpu_descriptor)
+    {
+      Ok(wgpu_render_pipeline) => {
+        let render_pipeline = GPURenderPipeline {
+          wgpu_render_pipeline,
+        };
+        let val = make_cppgc_object(scope, render_pipeline).into();
+        resolver.resolve(scope, val);
+      }
+      Err(err) => {
+        let err = make_pipeline_error(
+          scope,
+          GPUPipelineErrorReason::Validation,
+          &fmt_err(&err),
+        );
+        resolver.reject(scope, err.into());
+      }
     }
-    v8::Global::new(scope, promise)
+    Ok(v8::Global::new(scope, promise))
   }
 
   fn create_command_encoder<'a>(
@@ -602,19 +641,11 @@ impl GPUDevice {
     #[cfg(target_vendor = "apple")]
     scope.adjust_amount_of_external_allocated_memory(EXTERNAL_MEMORY_AMOUNT);
 
-    let (id, err) = self.instance.device_create_command_encoder(
-      self.id,
-      &wgpu_descriptor,
-      None,
-    );
-
-    self.error_handler.push_error(err);
+    let wgpu_command_encoder =
+      self.wgpu_device.create_command_encoder(&wgpu_descriptor);
 
     let encoder = GPUCommandEncoder {
-      instance: self.instance.clone(),
-      error_handler: self.error_handler.clone(),
-      id,
-      label,
+      wgpu_command_encoder,
       #[cfg(target_vendor = "apple")]
       weak: std::sync::OnceLock::new(),
     };
@@ -645,13 +676,14 @@ impl GPUDevice {
     obj
   }
 
+  #[reentrant]
   #[required(1)]
   #[cppgc]
   fn create_render_bundle_encoder(
     &self,
     #[webidl]
     descriptor: super::render_bundle::GPURenderBundleEncoderDescriptor,
-  ) -> GPURenderBundleEncoder {
+  ) -> Result<GPURenderBundleEncoder, JsErrorBox> {
     let wgpu_descriptor = wgpu_core::command::RenderBundleEncoderDescriptor {
       label: crate::transform_label(descriptor.label.clone()),
       color_formats: Cow::Owned(
@@ -672,52 +704,53 @@ impl GPUDevice {
       multiview: None,
     };
 
-    let res =
-      wgpu_core::command::RenderBundleEncoder::new(&wgpu_descriptor, self.id);
-    let (encoder, err) = match res {
-      Ok(encoder) => (encoder, None),
-      Err(e) => (
-        wgpu_core::command::RenderBundleEncoder::dummy(self.id),
-        Some(e),
-      ),
-    };
-
-    self.error_handler.push_error(err);
-
-    GPURenderBundleEncoder {
-      instance: self.instance.clone(),
-      error_handler: self.error_handler.clone(),
-      encoder: RefCell::new(Some(encoder)),
-      label: descriptor.label,
+    // 1. Validate texture format required features of each non-null element of descriptor.colorFormats with this.[[device]].
+    for &format in wgpu_descriptor.color_formats.iter().flatten() {
+      self.validate_texture_format_required_feature(format)?;
     }
+
+    // 2. If descriptor.depthStencilFormat is provided:
+    if let Some(ds) = wgpu_descriptor.depth_stencil {
+      // Validate texture format required features of descriptor.depthStencilFormat with this.[[device]].
+      self.validate_texture_format_required_feature(ds.format)?;
+    }
+
+    let encoder = self
+      .wgpu_device
+      .create_render_bundle_encoder(&wgpu_descriptor);
+
+    Ok(GPURenderBundleEncoder {
+      encoder: RefCell::new(encoder),
+      label: descriptor.label,
+    })
   }
 
+  #[reentrant]
   #[required(1)]
   #[cppgc]
   fn create_query_set(
     &self,
     #[webidl] descriptor: crate::query_set::GPUQuerySetDescriptor,
-  ) -> GPUQuerySet {
+  ) -> Result<GPUQuerySet, JsErrorBox> {
     let wgpu_descriptor = wgpu_core::resource::QuerySetDescriptor {
       label: crate::transform_label(descriptor.label.clone()),
       ty: descriptor.r#type.clone().into(),
       count: descriptor.count,
     };
 
-    let (id, err) =
+    if matches!(wgpu_descriptor.ty, wgpu_types::QueryType::Timestamp) {
       self
-        .instance
-        .device_create_query_set(self.id, &wgpu_descriptor, None);
-
-    self.error_handler.push_error(err);
-
-    GPUQuerySet {
-      instance: self.instance.clone(),
-      id,
-      r#type: descriptor.r#type,
-      count: descriptor.count,
-      label: descriptor.label,
+        .wgpu_device
+        .require_features(wgpu_types::Features::TIMESTAMP_QUERY)
+        .map_err(|err| {
+          let err = fmt_err(&err);
+          JsErrorBox::type_error(err)
+        })?;
     }
+
+    let wgpu_query_set = self.wgpu_device.create_query_set(&wgpu_descriptor);
+
+    Ok(GPUQuerySet { wgpu_query_set })
   }
 
   #[getter]
@@ -729,12 +762,7 @@ impl GPUDevice {
   #[required(1)]
   #[undefined]
   fn push_error_scope(&self, #[webidl] filter: super::error::GPUErrorFilter) {
-    self
-      .error_handler
-      .scopes
-      .lock()
-      .unwrap()
-      .push((filter, None));
+    self.wgpu_device.push_error_scope(filter.into());
   }
 
   #[async_method(fake)]
@@ -743,93 +771,64 @@ impl GPUDevice {
     &self,
     scope: &mut v8::HandleScope,
   ) -> Result<v8::Global<v8::Value>, JsErrorBox> {
-    if self.error_handler.is_lost.get().is_some() {
-      let val = v8::null(scope).cast::<v8::Value>();
-      return Ok(v8::Global::new(scope, val));
-    }
-
-    let Some((_, error)) = self.error_handler.scopes.lock().unwrap().pop()
-    else {
-      return Err(JsErrorBox::new(
+    match self.wgpu_device.pop_error_scope() {
+      Ok(maybe_error) => {
+        let val = if let Some(err) = maybe_error {
+          let err: GPUError = err.into();
+          deno_core::error::to_v8_error(scope, &err)
+        } else {
+          v8::null(scope).cast::<v8::Value>()
+        };
+        Ok(v8::Global::new(scope, val))
+      }
+      Err(EmptyErrorScopeStack {}) => Err(JsErrorBox::new(
         "DOMExceptionOperationError",
         "There are no error scopes on the error scope stack",
-      ));
-    };
-
-    let val = if let Some(err) = error {
-      deno_core::error::to_v8_error(scope, &err)
-    } else {
-      v8::null(scope).into()
-    };
-
-    Ok(v8::Global::new(scope, val))
+      )),
+    }
   }
 
   #[fast]
   fn start_capture(&self) {
-    unsafe {
-      self
-        .instance
-        .device_start_graphics_debugger_capture(self.id)
-    };
+    unsafe { self.wgpu_device.start_graphics_debugger_capture() };
   }
   #[fast]
   fn stop_capture(&self) {
     self
-      .instance
-      .device_poll(self.id, wgpu_types::PollType::wait_indefinitely())
+      .wgpu_device
+      .poll(wgpu_types::PollType::wait_indefinitely())
       .unwrap();
-    unsafe { self.instance.device_stop_graphics_debugger_capture(self.id) };
+    unsafe { self.wgpu_device.stop_graphics_debugger_capture() };
+  }
+}
+
+fn transform_compute_pipeline_descriptor(
+  descriptor: super::compute_pipeline::GPUComputePipelineDescriptor,
+) -> wgpu_core::pipeline::ComputePipelineDescriptor<'static> {
+  wgpu_core::pipeline::ComputePipelineDescriptor {
+    label: crate::transform_label(descriptor.label.clone()),
+    layout: descriptor.layout.into(),
+    stage: ProgrammableStageDescriptor {
+      module: descriptor.compute.module.wgpu_shader_module.clone(),
+      entry_point: descriptor.compute.entry_point.map(Into::into),
+      constants: descriptor.compute.constants.into_iter().collect(),
+      zero_initialize_workgroup_memory: true,
+    },
+    cache: None,
   }
 }
 
 impl GPUDevice {
-  fn new_compute_pipeline(
-    &self,
-    descriptor: super::compute_pipeline::GPUComputePipelineDescriptor,
-  ) -> (
-    GPUComputePipeline,
-    Option<wgpu_core::pipeline::CreateComputePipelineError>,
-  ) {
-    let wgpu_descriptor = wgpu_core::pipeline::ComputePipelineDescriptor {
-      label: crate::transform_label(descriptor.label.clone()),
-      layout: descriptor.layout.into(),
-      stage: ProgrammableStageDescriptor {
-        module: descriptor.compute.module.id,
-        entry_point: descriptor.compute.entry_point.map(Into::into),
-        constants: descriptor.compute.constants.into_iter().collect(),
-        zero_initialize_workgroup_memory: true,
-      },
-      cache: None,
-    };
-
-    let (id, err) = self.instance.device_create_compute_pipeline(
-      self.id,
-      &wgpu_descriptor,
-      None,
-    );
-
-    (
-      GPUComputePipeline {
-        instance: self.instance.clone(),
-        error_handler: self.error_handler.clone(),
-        id,
-        label: descriptor.label.clone(),
-      },
-      err,
-    )
-  }
-
-  fn new_render_pipeline(
+  fn transform_render_pipeline_descriptor(
     &self,
     descriptor: super::render_pipeline::GPURenderPipelineDescriptor,
-  ) -> (
-    GPURenderPipeline,
-    Option<wgpu_core::pipeline::CreateRenderPipelineError>,
-  ) {
+  ) -> Result<
+    wgpu_core::pipeline::ResolvedGeneralRenderPipelineDescriptor<'static>,
+    JsErrorBox,
+  > {
     let vertex = wgpu_core::pipeline::VertexState {
       stage: ProgrammableStageDescriptor {
-        module: descriptor.vertex.module.id,
+        module: descriptor.vertex.module.wgpu_shader_module.clone(),
         entry_point: descriptor.vertex.entry_point.map(Into::into),
         constants: descriptor.vertex.constants.into_iter().collect(),
         zero_initialize_workgroup_memory: true,
@@ -840,9 +839,8 @@ impl GPUDevice {
           .buffers
           .into_iter()
           .map(|b| {
-            b.into_option().map_or_else(
-              wgpu_core::pipeline::VertexBufferLayout::default,
-              |layout| wgpu_core::pipeline::VertexBufferLayout {
+            b.into_option().map(|layout| {
+              wgpu_core::pipeline::VertexBufferLayout {
                 array_stride: layout.array_stride,
                 step_mode: layout.step_mode.into(),
                 attributes: Cow::Owned(
@@ -856,8 +854,8 @@ impl GPUDevice {
                     })
                     .collect(),
                 ),
-              },
-            )
+              }
+            })
           })
           .collect(),
       ),
@@ -876,37 +874,42 @@ impl GPUDevice {
       conservative: false,
     };
 
-    let depth_stencil = descriptor.depth_stencil.map(|depth_stencil| {
-      let front = wgpu_types::StencilFaceState {
-        compare: depth_stencil.stencil_front.compare.into(),
-        fail_op: depth_stencil.stencil_front.fail_op.into(),
-        depth_fail_op: depth_stencil.stencil_front.depth_fail_op.into(),
-        pass_op: depth_stencil.stencil_front.pass_op.into(),
-      };
-      let back = wgpu_types::StencilFaceState {
-        compare: depth_stencil.stencil_back.compare.into(),
-        fail_op: depth_stencil.stencil_back.fail_op.into(),
-        depth_fail_op: depth_stencil.stencil_back.depth_fail_op.into(),
-        pass_op: depth_stencil.stencil_back.pass_op.into(),
-      };
+    let depth_stencil = descriptor
+      .depth_stencil
+      .map(|depth_stencil| -> Result<_, JsErrorBox> {
+        let front = wgpu_types::StencilFaceState {
+          compare: depth_stencil.stencil_front.compare.into(),
+          fail_op: depth_stencil.stencil_front.fail_op.into(),
+          depth_fail_op: depth_stencil.stencil_front.depth_fail_op.into(),
+          pass_op: depth_stencil.stencil_front.pass_op.into(),
+        };
+        let back = wgpu_types::StencilFaceState {
+          compare: depth_stencil.stencil_back.compare.into(),
+          fail_op: depth_stencil.stencil_back.fail_op.into(),
+          depth_fail_op: depth_stencil.stencil_back.depth_fail_op.into(),
+          pass_op: depth_stencil.stencil_back.pass_op.into(),
+        };
 
-      wgpu_types::DepthStencilState {
-        format: depth_stencil.format.into(),
-        depth_write_enabled: depth_stencil.depth_write_enabled,
-        depth_compare: depth_stencil.depth_compare.map(Into::into),
-        stencil: wgpu_types::StencilState {
-          front,
-          back,
-          read_mask: depth_stencil.stencil_read_mask,
-          write_mask: depth_stencil.stencil_write_mask,
-        },
-        bias: wgpu_types::DepthBiasState {
-          constant: depth_stencil.depth_bias,
-          slope_scale: depth_stencil.depth_bias_slope_scale,
-          clamp: depth_stencil.depth_bias_clamp,
-        },
-      }
-    });
+        let format = depth_stencil.format.into();
+        self.validate_texture_format_required_feature(format)?;
+        Ok(wgpu_types::DepthStencilState {
+          format,
+          depth_write_enabled: depth_stencil.depth_write_enabled,
+          depth_compare: depth_stencil.depth_compare.map(Into::into),
+          stencil: wgpu_types::StencilState {
+            front,
+            back,
+            read_mask: depth_stencil.stencil_read_mask,
+            write_mask: depth_stencil.stencil_write_mask,
+          },
+          bias: wgpu_types::DepthBiasState {
+            constant: depth_stencil.depth_bias,
+            slope_scale: depth_stencil.depth_bias_slope_scale,
+            clamp: depth_stencil.depth_bias_clamp,
+          },
+        })
+      })
+      .transpose()?;
 
     let multisample = wgpu_types::MultisampleState {
       count: descriptor.multisample.count,
@@ -916,12 +919,12 @@ impl GPUDevice {
         .alpha_to_coverage_enabled,
     };
 
-    let fragment =
-      descriptor
-        .fragment
-        .map(|fragment| wgpu_core::pipeline::FragmentState {
+    let fragment = descriptor
+      .fragment
+      .map(|fragment| -> Result<_, JsErrorBox> {
+        Ok(wgpu_core::pipeline::FragmentState {
           stage: ProgrammableStageDescriptor {
-            module: fragment.module.id,
+            module: fragment.module.wgpu_shader_module.clone(),
             entry_point: fragment.entry_point.map(Into::into),
             constants: fragment.constants.into_iter().collect(),
             zero_initialize_workgroup_memory: true,
@@ -930,56 +933,51 @@ impl GPUDevice {
             fragment
               .targets
               .into_iter()
-              .map(|target| {
-                target.into_option().map(|target| {
-                  wgpu_types::ColorTargetState {
-                    format: target.format.into(),
-                    blend: target.blend.map(|blend| wgpu_types::BlendState {
-                      color: wgpu_types::BlendComponent {
-                        src_factor: blend.color.src_factor.into(),
-                        dst_factor: blend.color.dst_factor.into(),
-                        operation: blend.color.operation.into(),
-                      },
-                      alpha: wgpu_types::BlendComponent {
-                        src_factor: blend.alpha.src_factor.into(),
-                        dst_factor: blend.alpha.dst_factor.into(),
-                        operation: blend.alpha.operation.into(),
-                      },
-                    }),
-                    write_mask: target.write_mask.into(),
-                  }
-                })
+              .map(|target| -> Result<_, JsErrorBox> {
+                target
+                  .into_option()
+                  .map(|target| -> Result<_, JsErrorBox> {
+                    let format = target.format.into();
+                    self.validate_texture_format_required_feature(format)?;
+                    Ok(wgpu_types::ColorTargetState {
+                      format,
+                      blend: target.blend.map(|blend| wgpu_types::BlendState {
+                        color: wgpu_types::BlendComponent {
+                          src_factor: blend.color.src_factor.into(),
+                          dst_factor: blend.color.dst_factor.into(),
+                          operation: blend.color.operation.into(),
+                        },
+                        alpha: wgpu_types::BlendComponent {
+                          src_factor: blend.alpha.src_factor.into(),
+                          dst_factor: blend.alpha.dst_factor.into(),
+                          operation: blend.alpha.operation.into(),
+                        },
+                      }),
+                      write_mask: target.write_mask.into(),
+                    })
+                  })
+                  .transpose()
               })
-              .collect(),
+              .collect::<Result<Vec<_>, JsErrorBox>>()?,
           ),
-        });
+        })
+      })
+      .transpose()?;
 
-    let wgpu_descriptor = wgpu_core::pipeline::RenderPipelineDescriptor {
-      label: crate::transform_label(descriptor.label.clone()),
-      layout: descriptor.layout.into(),
-      vertex,
-      primitive,
-      depth_stencil,
-      multisample,
-      fragment,
-      cache: None,
-      multiview_mask: None,
-    };
-
-    let (id, err) = self.instance.device_create_render_pipeline(
-      self.id,
-      &wgpu_descriptor,
-      None,
-    );
-
-    (
-      GPURenderPipeline {
-        instance: self.instance.clone(),
-        error_handler: self.error_handler.clone(),
-        id,
-        label: descriptor.label,
+    Ok(
+      wgpu_core::pipeline::ResolvedGeneralRenderPipelineDescriptor {
+        label: crate::transform_label(descriptor.label.clone()),
+        layout: descriptor.layout.into(),
+        vertex: wgpu_core::pipeline::RenderPipelineVertexProcessor::Vertex(
+          vertex,
+        ),
+        primitive,
+        depth_stencil,
+        multisample,
+        fragment,
+        cache: None,
+        multiview_mask: None,
       },
-      err,
     )
   }
 }
@@ -1039,17 +1037,13 @@ impl GPUDeviceLostInfo {
 #[op2(fast)]
 pub fn op_webgpu_device_start_capture(#[cppgc] device: &GPUDevice) {
   unsafe {
-    device
-      .instance
-      .device_start_graphics_debugger_capture(device.id);
+    device.wgpu_device.start_graphics_debugger_capture();
   }
 }
 
 #[op2(fast)]
 pub fn op_webgpu_device_stop_capture(#[cppgc] device: &GPUDevice) {
   unsafe {
-    device
-      .instance
-      .device_stop_graphics_debugger_capture(device.id);
+    device.wgpu_device.stop_graphics_debugger_capture();
   }
 }

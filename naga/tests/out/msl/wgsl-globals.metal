@@ -52,6 +52,7 @@ void test_msl_packed_vec3_(
     metal::float3 l0_ = data.v3_;
     metal::float2 l1_ = metal::float3(data.v3_).zx;
     test_msl_packed_vec3_as_arg(data.v3_);
+    metal::uint3 bc = as_type<metal::uint3>(metal::float3(data.v3_));
     metal::float3 mvm0_ = metal::float3(data.v3_) * metal::float3x3 {};
     metal::float3 mvm1_ = metal::float3x3 {} * metal::float3(data.v3_);
     metal::float3 svm0_ = data.v3_ * 2.0;
@@ -60,7 +61,7 @@ void test_msl_packed_vec3_(
 }
 
 kernel void main_(
-  metal::uint3 __local_invocation_id [[thread_position_in_threadgroup]]
+  uint __local_invocation_index [[thread_index_in_threadgroup]]
 , threadgroup type_2& wg
 , threadgroup metal::atomic_uint& at_1
 , device FooStruct& alignment [[user(fake0)]]
@@ -72,7 +73,7 @@ kernel void main_(
 , constant type_15& global_nested_arrays_of_matrices_4x2_ [[user(fake0)]]
 , constant _mslBufferSizes& _buffer_sizes [[user(fake0)]]
 ) {
-    if (metal::all(__local_invocation_id == metal::uint3(0u))) {
+    if (__local_invocation_index == 0u) {
         wg = {};
         metal::atomic_store_explicit(&at_1, 0, metal::memory_order_relaxed);
     }

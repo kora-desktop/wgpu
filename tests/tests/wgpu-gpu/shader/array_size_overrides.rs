@@ -1,7 +1,7 @@
 use std::mem::size_of_val;
 use wgpu::util::DeviceExt;
 use wgpu::{BufferDescriptor, BufferUsages, MapMode, PollType};
-use wgpu_test::{fail_if, gpu_test, GpuTestConfiguration, TestParameters, TestingContext};
+use wgpu_test::{apply, fail_if, gpu_test, GpuTestConfiguration, TestParameters, TestingContext};
 
 pub fn all_tests(vec: &mut Vec<wgpu_test::GpuTestInitializer>) {
     vec.push(ARRAY_SIZE_OVERRIDES);
@@ -50,7 +50,7 @@ const SHADER: &str = r#"
     }
 "#;
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static ARRAY_SIZE_OVERRIDES: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -60,7 +60,7 @@ static ARRAY_SIZE_OVERRIDES: GpuTestConfiguration = GpuTestConfiguration::new()
                 wgpu_test::FailureCase::molten_vk()
                     .validation_error("Shader library compile failed")
                     .validation_error("could not be compiled into pipeline")
-                    .panic("Unexpected Vulkan error: ERROR_INITIALIZATION_FAILED"),
+                    .unexpected_error("Unexpected Vulkan error: ERROR_INITIALIZATION_FAILED"),
             ),
     )
     .run_async(move |ctx| async move {
@@ -156,7 +156,7 @@ async fn array_size_overrides(
     mapping_buffer.slice(..).map_async(MapMode::Read, |_| ());
     ctx.async_poll(PollType::wait_indefinitely()).await.unwrap();
 
-    let mapped = mapping_buffer.slice(..).get_mapped_range();
+    let mapped = mapping_buffer.slice(..).get_mapped_range().unwrap();
 
     let typed: &[u32] = bytemuck::cast_slice(&mapped);
     assert_eq!(typed, out);

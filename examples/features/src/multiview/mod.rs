@@ -74,6 +74,8 @@ impl crate::framework::Example for Example {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            // Not usable on GLES/WebGL: the blitter binds single-layer `D2` views of this array texture.
+            texture_binding_view_dimension: None,
         });
         let entire_texture_view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: None,
@@ -85,6 +87,7 @@ impl crate::framework::Example for Example {
             mip_level_count: None,
             base_array_layer: 0,
             array_layer_count: Some(NUM_LAYERS),
+            swizzle: wgpu::TextureComponentSwizzle::default(),
         });
         let mut views = Vec::new();
         for i in 0..NUM_LAYERS {
@@ -98,6 +101,7 @@ impl crate::framework::Example for Example {
                 mip_level_count: None,
                 base_array_layer: i,
                 array_layer_count: Some(1),
+                swizzle: wgpu::TextureComponentSwizzle::default(),
             }));
         }
         let blitter = wgpu::util::TextureBlitter::new(device, config.format);

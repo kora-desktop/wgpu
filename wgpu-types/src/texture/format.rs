@@ -467,9 +467,14 @@ pub enum TextureFormat {
 // There are some additional texture format helpers in `wgpu-core/src/conv.rs`,
 // that may need to be modified along with the ones here.
 impl TextureFormat {
-    /// Returns the aspect-specific format of the original format
+    /// Returns the format of a view on specific aspect(s) of this format.
     ///
-    /// see <https://gpuweb.github.io/gpuweb/#abstract-opdef-resolving-gputextureaspect>
+    /// Depth/stencil formats may be viewed as they are (with `TextureAspect::All`), or
+    /// as either depth or stencil separately.
+    ///
+    /// Multi-plane formats may only be viewed as a single plane.
+    ///
+    /// See <https://gpuweb.github.io/gpuweb/#abstract-opdef-resolving-gputextureaspect>.
     #[must_use]
     pub fn aspect_specific_format(&self, aspect: TextureAspect) -> Option<Self> {
         match (*self, aspect) {
@@ -538,14 +543,22 @@ impl TextureFormat {
     }
 
     /// Returns the subsampling factor for the indicated plane of a multi-planar format.
+    ///
+    /// Although it does not make sense for `plane` to be `Some` when `self` is a
+    /// single-plane format, it is accepted for backwards compatibility.
+    /// `(1, 1)` is returned for any single-plane format, regardless of `plane`.
+    ///
+    /// # Panics
+    ///
+    /// - If `self` is a multi-planar format and `plane` does not specify a valid plane.
     #[must_use]
     pub fn subsampling_factors(&self, plane: Option<u32>) -> (u32, u32) {
         match *self {
             Self::NV12 | Self::P010 => match plane {
                 Some(0) => (1, 1),
                 Some(1) => (2, 2),
-                Some(plane) => unreachable!("plane {plane} is not valid for {self:?}"),
-                None => unreachable!("the plane must be specified for multi-planar formats"),
+                Some(plane) => panic!("plane {plane} is not valid for {self:?}"),
+                None => panic!("the plane must be specified for multi-planar formats"),
             },
             _ => (1, 1),
         }
@@ -924,7 +937,8 @@ impl TextureFormat {
         // Flags
         let basic =
             TextureUsages::COPY_SRC | TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING;
-        let attachment = basic | TextureUsages::RENDER_ATTACHMENT | TextureUsages::TRANSIENT;
+        let attachment =
+            basic | TextureUsages::RENDER_ATTACHMENT | TextureUsages::TRANSIENT_ATTACHMENT;
         let storage = basic | TextureUsages::STORAGE_BINDING;
         let binding = TextureUsages::TEXTURE_BINDING;
         let all_flags = attachment | storage | binding;
@@ -999,10 +1013,8 @@ impl TextureFormat {
             Self::Depth32Float =>         (        msaa, attachment),
             Self::Depth32FloatStencil8 => (        msaa, attachment),
 
-            // We only support sampling nv12 and p010 textures until we
-            // implement transfer plane data.
-            Self::NV12 =>                 (        none,    binding),
-            Self::P010 =>                 (        none,    binding),
+            Self::NV12 =>                 (        none, attachment),
+            Self::P010 =>                 (        none,      basic),
 
             Self::R16Unorm =>             (        msaa | s_ro_wo,    storage),
             Self::R16Snorm =>             (        msaa | s_ro_wo,    storage),
@@ -1567,7 +1579,12 @@ impl TextureFormat {
         }
     }
 
-    /// Strips the `Srgb` suffix from the given texture format.
+    /// Changes `*UnormSrgb` texture formats to `*Unorm`.
+    ///
+    /// Given a texture format which implicitly performs sRGB decoding when read in shaders and
+    /// encoding when written to as a render target, this returns the corresponding `Unorm` format
+    /// which performs only linear scaling.
+    /// All other formats are returned unchanged.
     #[must_use]
     pub fn remove_srgb_suffix(&self) -> TextureFormat {
         match *self {
@@ -1591,7 +1608,11 @@ impl TextureFormat {
         }
     }
 
-    /// Adds an `Srgb` suffix to the given texture format, if the format supports it.
+    /// Changes `*Unorm` texture formats to `*UnormSrgb`.
+    ///
+    /// Given a `Unorm` texture format, this returns a texture format which implicitly performs sRGB
+    /// decoding when read in shaders and encoding when written to as a render target.
+    /// All other formats are returned unchanged.
     #[must_use]
     pub fn add_srgb_suffix(&self) -> TextureFormat {
         match *self {
@@ -1615,9 +1636,14 @@ impl TextureFormat {
         }
     }
 
-    /// Returns `true` for srgb formats.
+    /// Returns `true` for `*Srgb` formats: those which, when read by a shader, automatically apply
+    /// sRGB decoding, and when written to as a render target, automatically apply sRGB encoding.
+    ///
+    /// This does not relate to whether or not the contents of the texture are expected to be in
+    /// the sRGB color space; that is determined by how it is used (in the case of surface
+    /// textures, by the [`SurfaceColorSpace`][crate::SurfaceColorSpace]).
     #[must_use]
-    pub fn is_srgb(&self) -> bool {
+    pub fn has_srgb_suffix(&self) -> bool {
         *self != self.remove_srgb_suffix()
     }
 

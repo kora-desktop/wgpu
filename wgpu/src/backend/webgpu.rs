@@ -3,7 +3,7 @@
 mod defined_non_null_js_value;
 mod ext_bindings;
 #[allow(clippy::allow_attributes)]
-mod webgpu_sys;
+pub(crate) mod webgpu_sys;
 
 use alloc::{
     boxed::Box,
@@ -22,6 +22,7 @@ use core::{
     pin::Pin,
     task::{self, Poll},
 };
+use wgpu_sync::atomic::{AtomicU8, Ordering};
 use wgt::Backends;
 
 use js_sys::Promise;
@@ -70,19 +71,59 @@ impl fmt::Debug for ContextWebGpu {
     }
 }
 
-impl crate::Error {
-    fn from_js(js_error: js_sys::Object) -> Self {
-        let source = Box::<dyn core::error::Error + Send + Sync>::from("<WebGPU Error>");
-        if let Some(js_error) = js_error.dyn_ref::<webgpu_sys::GpuValidationError>() {
-            crate::Error::Validation {
-                source,
-                description: js_error.message(),
-            }
-        } else if js_error.has_type::<webgpu_sys::GpuOutOfMemoryError>() {
-            crate::Error::OutOfMemory { source }
-        } else {
-            panic!("Unexpected error");
+fn error_from_js(js_error: js_sys::Object) -> crate::Error {
+    let source = Box::<dyn core::error::Error + Send + Sync>::from("<WebGPU Error>");
+    if let Some(js_error) = js_error.dyn_ref::<webgpu_sys::GpuValidationError>() {
+        crate::Error::Validation {
+            source,
+            description: js_error.message(),
         }
+    } else if let Some(js_error) = js_error.dyn_ref::<webgpu_sys::GpuInternalError>() {
+        crate::Error::Internal {
+            source,
+            description: js_error.message(),
+        }
+    } else if js_error.has_type::<webgpu_sys::GpuOutOfMemoryError>() {
+        crate::Error::OutOfMemory { source }
+    } else {
+        let constructor = js_error
+            .constructor()
+            .name()
+            .as_string()
+            .unwrap_or_default();
+        let value = js_error.to_string().as_string().unwrap_or_default();
+        panic!("Unexpected error: constructor={constructor} value={value}");
+    }
+}
+
+/// A callback invoked when wgpu releases its reference to an externally
+/// owned WebGPU resource (e.g. a `GpuTexture` passed to
+/// [`crate::Device::create_texture_from_webgpu_handle`]).
+///
+/// This is the WebGPU counterpart of [`wgpu_hal::DropCallback`].
+pub type DropCallback = Box<dyn FnOnce() + 'static>;
+
+pub(crate) struct DropGuard {
+    callback: Option<DropCallback>,
+}
+
+impl DropGuard {
+    fn new(callback: Option<DropCallback>) -> Self {
+        Self { callback }
+    }
+}
+
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        if let Some(cb) = self.callback.take() {
+            cb();
+        }
+    }
+}
+
+impl fmt::Debug for DropGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DropGuard").finish()
     }
 }
 
@@ -106,63 +147,41 @@ enum WebShaderCompilationInfo {
     },
 }
 
-fn map_utf16_to_utf8_offset(utf16_offset: u32, text: &str) -> u32 {
-    let mut utf16_i = 0;
-    for (utf8_index, c) in text.char_indices() {
-        if utf16_i >= utf16_offset {
-            return utf8_index as u32;
-        }
-        utf16_i += c.len_utf16() as u32;
-    }
-    if utf16_i >= utf16_offset {
-        text.len() as u32
-    } else {
-        log::error!("UTF16 offset {utf16_offset} is out of bounds for string {text}");
-        u32::MAX
-    }
-}
+fn compilation_message_from_js(
+    js_message: webgpu_sys::GpuCompilationMessage,
+    compilation_info: &WebShaderCompilationInfo,
+) -> crate::CompilationMessage {
+    let message_type = match js_message.type_() {
+        webgpu_sys::GpuCompilationMessageType::Error => crate::CompilationMessageType::Error,
+        webgpu_sys::GpuCompilationMessageType::Warning => crate::CompilationMessageType::Warning,
+        webgpu_sys::GpuCompilationMessageType::Info => crate::CompilationMessageType::Info,
+        _ => crate::CompilationMessageType::Error,
+    };
+    let utf16_offset = js_message.offset() as u32;
+    let utf16_length = js_message.length() as u32;
+    let span = match compilation_info {
+        WebShaderCompilationInfo::Wgsl { .. } if utf16_offset == 0 && utf16_length == 0 => None,
+        WebShaderCompilationInfo::Wgsl { source } => {
+            let line_number = js_message.line_num() as u32; // That's legal, because we're counting lines the same way
+            let utf16_line_position = js_message.line_pos() as u32;
 
-impl crate::CompilationMessage {
-    fn from_js(
-        js_message: webgpu_sys::GpuCompilationMessage,
-        compilation_info: &WebShaderCompilationInfo,
-    ) -> Self {
-        let message_type = match js_message.type_() {
-            webgpu_sys::GpuCompilationMessageType::Error => crate::CompilationMessageType::Error,
-            webgpu_sys::GpuCompilationMessageType::Warning => {
-                crate::CompilationMessageType::Warning
-            }
-            webgpu_sys::GpuCompilationMessageType::Info => crate::CompilationMessageType::Info,
-            _ => crate::CompilationMessageType::Error,
-        };
-        let utf16_offset = js_message.offset() as u32;
-        let utf16_length = js_message.length() as u32;
-        let span = match compilation_info {
-            WebShaderCompilationInfo::Wgsl { .. } if utf16_offset == 0 && utf16_length == 0 => None,
-            WebShaderCompilationInfo::Wgsl { source } => {
-                let offset = map_utf16_to_utf8_offset(utf16_offset, source);
-                let length = map_utf16_to_utf8_offset(utf16_length, &source[offset as usize..]);
-                let line_number = js_message.line_num() as u32; // That's legal, because we're counting lines the same way
-
-                let prefix = &source[..offset as usize];
-                let line_start = prefix.rfind('\n').map(|pos| pos + 1).unwrap_or(0) as u32;
-                let line_position = offset - line_start + 1; // Counting UTF-8 byte indices
-
-                Some(crate::SourceLocation {
-                    offset,
-                    length,
+            Some(
+                wgt::Utf16SourceLocation {
+                    offset: utf16_offset,
+                    length: utf16_length,
                     line_number,
-                    line_position,
-                })
-            }
-            WebShaderCompilationInfo::Transformed { .. } => None,
-        };
-
-        crate::CompilationMessage {
-            message: js_message.message(),
-            message_type,
-            location: span,
+                    line_position: utf16_line_position,
+                }
+                .to_utf8(source),
+            )
         }
+        WebShaderCompilationInfo::Transformed { .. } => None,
+    };
+
+    crate::CompilationMessage {
+        message: js_message.message(),
+        message_type,
+        location: span,
     }
 }
 
@@ -547,6 +566,10 @@ fn map_vertex_format(format: wgt::VertexFormat) -> webgpu_sys::GpuVertexFormat {
         VertexFormat::Sint32x4 => vf::Sint32x4,
         VertexFormat::Unorm10_10_10_2 => vf::Unorm1010102,
         VertexFormat::Unorm8x4Bgra => vf::Unorm8x4Bgra,
+        VertexFormat::Snorm10_10_10_2 => {
+            // https://github.com/gfx-rs/wgpu/issues/10216
+            panic!("snorm10-10-10-2 is not yet available on the WebGPU backend")
+        }
         VertexFormat::Float64
         | VertexFormat::Float64x2
         | VertexFormat::Float64x3
@@ -622,7 +645,7 @@ fn map_buffer_copy_view(
     if let Some(rows_per_image) = view.layout.rows_per_image {
         mapped.set_rows_per_image(rows_per_image);
     }
-    mapped.set_offset(view.layout.offset as f64);
+    mapped.set_offset_f64(view.layout.offset as f64);
     mapped
 }
 
@@ -632,7 +655,7 @@ fn map_texture_copy_view(
     let texture = view.texture.inner.as_webgpu();
     let mapped = webgpu_sys::GpuTexelCopyTextureInfo::new(&texture.inner);
     mapped.set_mip_level(view.mip_level);
-    mapped.set_origin(&map_origin_3d(view.origin));
+    mapped.set_origin_gpu_origin_3d_dict(&map_origin_3d(view.origin));
     mapped.set_aspect(map_texture_aspect(view.aspect));
     mapped
 }
@@ -643,7 +666,7 @@ fn map_tagged_texture_copy_view(
     let texture = view.texture.inner.as_webgpu();
     let mapped = webgpu_sys::GpuCopyExternalImageDestInfo::new(&texture.inner);
     mapped.set_mip_level(view.mip_level);
-    mapped.set_origin(&map_origin_3d(view.origin));
+    mapped.set_origin_gpu_origin_3d_dict(&map_origin_3d(view.origin));
     mapped.set_aspect(map_texture_aspect(view.aspect));
     // mapped.set_color_space(map_color_space(view.color_space));
     mapped.set_premultiplied_alpha(view.premultiplied_alpha);
@@ -653,8 +676,30 @@ fn map_tagged_texture_copy_view(
 fn map_external_texture_copy_view(
     view: &crate::CopyExternalImageSourceInfo,
 ) -> webgpu_sys::GpuCopyExternalImageSourceInfo {
-    let mapped = webgpu_sys::GpuCopyExternalImageSourceInfo::new(&view.source);
-    mapped.set_origin(&map_origin_2d(view.origin));
+    let mapped = match &view.source {
+        crate::ExternalImageSource::ImageBitmap(bitmap) => {
+            webgpu_sys::GpuCopyExternalImageSourceInfo::new(bitmap)
+        }
+        crate::ExternalImageSource::HTMLImageElement(image) => {
+            webgpu_sys::GpuCopyExternalImageSourceInfo::new_with_html_image_element(image)
+        }
+        crate::ExternalImageSource::HTMLVideoElement(video) => {
+            webgpu_sys::GpuCopyExternalImageSourceInfo::new_with_html_video_element(video)
+        }
+        crate::ExternalImageSource::ImageData(image_data) => {
+            webgpu_sys::GpuCopyExternalImageSourceInfo::new_with_image_data(image_data)
+        }
+        crate::ExternalImageSource::HTMLCanvasElement(canvas) => {
+            webgpu_sys::GpuCopyExternalImageSourceInfo::new_with_html_canvas_element(canvas)
+        }
+        crate::ExternalImageSource::OffscreenCanvas(offscreen_canvas) => {
+            webgpu_sys::GpuCopyExternalImageSourceInfo::new_with_offscreen_canvas(offscreen_canvas)
+        }
+        crate::ExternalImageSource::VideoFrame(video_frame) => {
+            webgpu_sys::GpuCopyExternalImageSourceInfo::new_with_video_frame(video_frame)
+        }
+    };
+    mapped.set_origin_gpu_origin_2d_dict(&map_origin_2d(view.origin));
     mapped.set_flip_y(view.flip_y);
     mapped
 }
@@ -668,6 +713,26 @@ fn map_texture_aspect(aspect: wgt::TextureAspect) -> webgpu_sys::GpuTextureAspec
             panic!("multi-plane textures are not supported")
         }
     }
+}
+
+fn map_component_swizzle(swizzle: wgt::ComponentSwizzle) -> char {
+    match swizzle {
+        wgt::ComponentSwizzle::Zero => '0',
+        wgt::ComponentSwizzle::One => '1',
+        wgt::ComponentSwizzle::R => 'r',
+        wgt::ComponentSwizzle::G => 'g',
+        wgt::ComponentSwizzle::B => 'b',
+        wgt::ComponentSwizzle::A => 'a',
+    }
+}
+fn map_texture_component_swizzle(
+    swizzle: wgt::TextureComponentSwizzle,
+) -> arrayvec::ArrayString<4> {
+    let mut s = arrayvec::ArrayString::new();
+    for component in [swizzle.r, swizzle.g, swizzle.b, swizzle.a] {
+        s.push(map_component_swizzle(component));
+    }
+    s
 }
 
 fn map_filter_mode(mode: wgt::FilterMode) -> webgpu_sys::GpuFilterMode {
@@ -711,82 +776,16 @@ fn map_map_mode(mode: crate::MapMode) -> u32 {
     }
 }
 
-const FEATURES_MAPPING: [(wgt::Features, webgpu_sys::GpuFeatureName); 16] = [
-    (
-        wgt::Features::DEPTH_CLIP_CONTROL,
-        webgpu_sys::GpuFeatureName::DepthClipControl,
-    ),
-    (
-        wgt::Features::DEPTH32FLOAT_STENCIL8,
-        webgpu_sys::GpuFeatureName::Depth32floatStencil8,
-    ),
-    (
-        wgt::Features::TEXTURE_COMPRESSION_BC,
-        webgpu_sys::GpuFeatureName::TextureCompressionBc,
-    ),
-    (
-        wgt::Features::TEXTURE_COMPRESSION_BC_SLICED_3D,
-        webgpu_sys::GpuFeatureName::TextureCompressionBcSliced3d,
-    ),
-    (
-        wgt::Features::TEXTURE_COMPRESSION_ETC2,
-        webgpu_sys::GpuFeatureName::TextureCompressionEtc2,
-    ),
-    (
-        wgt::Features::TEXTURE_COMPRESSION_ASTC,
-        webgpu_sys::GpuFeatureName::TextureCompressionAstc,
-    ),
-    (
-        wgt::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D,
-        webgpu_sys::GpuFeatureName::TextureCompressionAstcSliced3d,
-    ),
-    (
-        wgt::Features::TIMESTAMP_QUERY,
-        webgpu_sys::GpuFeatureName::TimestampQuery,
-    ),
-    (
-        wgt::Features::INDIRECT_FIRST_INSTANCE,
-        webgpu_sys::GpuFeatureName::IndirectFirstInstance,
-    ),
-    (
-        wgt::Features::SHADER_F16,
-        webgpu_sys::GpuFeatureName::ShaderF16,
-    ),
-    (
-        wgt::Features::RG11B10UFLOAT_RENDERABLE,
-        webgpu_sys::GpuFeatureName::Rg11b10ufloatRenderable,
-    ),
-    (
-        wgt::Features::BGRA8UNORM_STORAGE,
-        webgpu_sys::GpuFeatureName::Bgra8unormStorage,
-    ),
-    (
-        wgt::Features::FLOAT32_FILTERABLE,
-        webgpu_sys::GpuFeatureName::Float32Filterable,
-    ),
-    (
-        wgt::Features::FLOAT32_BLENDABLE,
-        webgpu_sys::GpuFeatureName::Float32Blendable,
-    ),
-    (
-        wgt::Features::DUAL_SOURCE_BLENDING,
-        webgpu_sys::GpuFeatureName::DualSourceBlending,
-    ),
-    (
-        wgt::Features::CLIP_DISTANCES,
-        webgpu_sys::GpuFeatureName::ClipDistances,
-    ),
-];
-
 fn map_wgt_features(supported_features: webgpu_sys::GpuSupportedFeatures) -> wgt::Features {
-    let mut features = wgt::Features::empty();
-    for (wgpu_feat, web_feat) in FEATURES_MAPPING {
-        match wasm_bindgen::JsValue::from(web_feat).as_string() {
-            Some(value) if supported_features.has(&value) => features |= wgpu_feat,
-            _ => {}
-        }
+    let mut wgpu_features = wgt::Features::default();
+    for feature in supported_features.values().into_iter() {
+        let feature = feature.expect("`GpuSupportedFeatures` elements should be valid");
+        let feature = feature
+            .as_string()
+            .expect("`GpuSupportedFeatures` should be string set");
+        wgpu_features |= feature.parse::<wgt::Features>().unwrap_or_default();
     }
-    features
+    wgpu_features
 }
 
 fn map_wgt_limits(limits: webgpu_sys::GpuSupportedLimits) -> wgt::Limits {
@@ -796,6 +795,7 @@ fn map_wgt_limits(limits: webgpu_sys::GpuSupportedLimits) -> wgt::Limits {
         max_texture_dimension_3d: limits.max_texture_dimension_3d(),
         max_texture_array_layers: limits.max_texture_array_layers(),
         max_bind_groups: limits.max_bind_groups(),
+        max_bind_groups_plus_vertex_buffers: limits.max_bind_groups_plus_vertex_buffers(),
         max_bindings_per_bind_group: limits.max_bindings_per_bind_group(),
         max_dynamic_uniform_buffers_per_pipeline_layout: limits
             .max_dynamic_uniform_buffers_per_pipeline_layout(),
@@ -804,7 +804,11 @@ fn map_wgt_limits(limits: webgpu_sys::GpuSupportedLimits) -> wgt::Limits {
         max_sampled_textures_per_shader_stage: limits.max_sampled_textures_per_shader_stage(),
         max_samplers_per_shader_stage: limits.max_samplers_per_shader_stage(),
         max_storage_buffers_per_shader_stage: limits.max_storage_buffers_per_shader_stage(),
+        max_storage_buffers_in_vertex_stage: limits.max_storage_buffers_in_vertex_stage(),
+        max_storage_buffers_in_fragment_stage: limits.max_storage_buffers_in_fragment_stage(),
         max_storage_textures_per_shader_stage: limits.max_storage_textures_per_shader_stage(),
+        max_storage_textures_in_vertex_stage: limits.max_storage_textures_in_vertex_stage(),
+        max_storage_textures_in_fragment_stage: limits.max_storage_textures_in_fragment_stage(),
         max_uniform_buffers_per_shader_stage: limits.max_uniform_buffers_per_shader_stage(),
         max_binding_array_elements_per_shader_stage: 0,
         max_binding_array_sampler_elements_per_shader_stage: 0,
@@ -829,10 +833,10 @@ fn map_wgt_limits(limits: webgpu_sys::GpuSupportedLimits) -> wgt::Limits {
         max_immediate_size: wgt::Limits::default().max_immediate_size,
         max_non_sampler_bindings: wgt::Limits::default().max_non_sampler_bindings,
 
-        max_task_mesh_workgroup_total_count: wgt::Limits::default()
-            .max_task_mesh_workgroup_total_count,
-        max_task_mesh_workgroups_per_dimension: wgt::Limits::default()
-            .max_task_mesh_workgroups_per_dimension,
+        max_task_workgroup_total_count: wgt::Limits::default().max_task_workgroup_total_count,
+        max_task_workgroups_per_dimension: wgt::Limits::default().max_task_workgroups_per_dimension,
+        max_mesh_workgroup_total_count: wgt::Limits::default().max_mesh_workgroup_total_count,
+        max_mesh_workgroups_per_dimension: wgt::Limits::default().max_mesh_workgroups_per_dimension,
         max_task_invocations_per_workgroup: wgt::Limits::default()
             .max_task_invocations_per_workgroup,
         max_task_invocations_per_dimension: wgt::Limits::default()
@@ -852,8 +856,13 @@ fn map_wgt_limits(limits: webgpu_sys::GpuSupportedLimits) -> wgt::Limits {
         max_tlas_instance_count: wgt::Limits::default().max_tlas_instance_count,
         max_acceleration_structures_per_shader_stage: wgt::Limits::default()
             .max_acceleration_structures_per_shader_stage,
+        max_buffers_and_acceleration_structures_per_shader_stage: wgt::Limits::default()
+            .max_buffers_and_acceleration_structures_per_shader_stage,
 
         max_multiview_view_count: wgt::Limits::default().max_multiview_view_count,
+
+        max_ray_dispatch_count: wgt::Limits::default().max_ray_dispatch_count,
+        max_ray_recursion_depth: wgt::Limits::default().max_ray_recursion_depth,
     }
 }
 
@@ -863,20 +872,24 @@ fn map_adapter_info(adapter_info: &webgpu_sys::GpuAdapterInfo) -> wgt::AdapterIn
         name: adapter_info.description().to_string(),
         vendor: 0,
         device: 0,
-        device_type: wgt::DeviceType::Other,
+        device_type: if adapter_info.is_fallback_adapter() {
+            wgt::DeviceType::Cpu
+        } else {
+            wgt::DeviceType::Other
+        },
         device_pci_bus_id: String::new(),
         driver: String::new(),
         driver_info: String::new(),
         backend: wgt::Backend::BrowserWebGpu,
-        subgroup_min_size: wgt::MINIMUM_SUBGROUP_MIN_SIZE,
-        subgroup_max_size: wgt::MAXIMUM_SUBGROUP_MAX_SIZE,
-        transient_saves_memory: false,
+        subgroup_min_size: adapter_info.subgroup_min_size(),
+        subgroup_max_size: adapter_info.subgroup_max_size(),
+        transient_saves_memory: None,
         limit_bucket: None,
     }
 }
 
-fn map_js_sys_limits(limits: &wgt::Limits) -> js_sys::Object {
-    let object = js_sys::Object::new();
+fn map_js_sys_limits(limits: &wgt::Limits) -> js_sys::Object<js_sys::Number> {
+    let object = js_sys::Object::<js_sys::Number>::new_typed();
 
     macro_rules! set_properties {
         (($from:expr) => ($on:expr) : $(($js_ident:ident, $rs_ident:ident)),* $(,)?) => {
@@ -903,14 +916,18 @@ fn map_js_sys_limits(limits: &wgt::Limits) -> js_sys::Object {
         (maxTextureDimension3D, max_texture_dimension_3d),
         (maxTextureArrayLayers, max_texture_array_layers),
         (maxBindGroups, max_bind_groups),
-        // TODO: (maxBindGroupsPlusVertexBuffers, max_bind_groups_plus_vertex_buffers),
+        (maxBindGroupsPlusVertexBuffers, max_bind_groups_plus_vertex_buffers),
         (maxBindingsPerBindGroup, max_bindings_per_bind_group),
         (maxDynamicUniformBuffersPerPipelineLayout, max_dynamic_uniform_buffers_per_pipeline_layout),
         (maxDynamicStorageBuffersPerPipelineLayout, max_dynamic_storage_buffers_per_pipeline_layout),
         (maxSampledTexturesPerShaderStage, max_sampled_textures_per_shader_stage),
         (maxSamplersPerShaderStage, max_samplers_per_shader_stage),
         (maxStorageBuffersPerShaderStage, max_storage_buffers_per_shader_stage),
+        (maxStorageBuffersInVertexStage, max_storage_buffers_in_vertex_stage),
+        (maxStorageBuffersInFragmentStage, max_storage_buffers_in_fragment_stage),
         (maxStorageTexturesPerShaderStage, max_storage_textures_per_shader_stage),
+        (maxStorageTexturesInVertexStage, max_storage_textures_in_vertex_stage),
+        (maxStorageTexturesInFragmentStage, max_storage_textures_in_fragment_stage),
         (maxUniformBuffersPerShaderStage, max_uniform_buffers_per_shader_stage),
         (maxUniformBufferBindingSize, max_uniform_buffer_binding_size),
         (maxStorageBufferBindingSize, max_storage_buffer_binding_size),
@@ -934,23 +951,21 @@ fn map_js_sys_limits(limits: &wgt::Limits) -> js_sys::Object {
     object
 }
 
-type JsFutureResult = Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
-
 fn future_request_adapter(
-    result: JsFutureResult,
+    result: Result<js_sys::JsNullable<webgpu_sys::GpuAdapter>, wasm_bindgen::JsValue>,
     requested_backends: Backends,
 ) -> Result<dispatch::DispatchAdapter, wgt::RequestAdapterError> {
-    let web_adapter: Option<webgpu_sys::GpuAdapter> =
-        result.and_then(wasm_bindgen::JsCast::dyn_into).ok();
-    web_adapter
-        .map(|adapter| {
-            WebAdapter {
+    result
+        .map_err(|_| request_adapter_null_error(requested_backends))
+        .and_then(|adapter| match adapter.into_option() {
+            Some(adapter) => Ok(WebAdapter {
                 inner: adapter,
                 ident: crate::cmp::Identifier::create(),
+                cached_properties: Rc::new(CachedProperties::default()),
             }
-            .into()
+            .into()),
+            None => Err(request_adapter_null_error(requested_backends)),
         })
-        .ok_or_else(|| request_adapter_null_error(requested_backends))
 }
 
 // Translate WebGPU’s null return into our error.
@@ -968,25 +983,34 @@ fn request_adapter_null_error(requested_backends: Backends) -> wgt::RequestAdapt
 }
 
 fn future_request_device(
-    result: JsFutureResult,
+    result: Result<webgpu_sys::GpuDevice, wasm_bindgen::JsValue>,
 ) -> Result<(dispatch::DispatchDevice, dispatch::DispatchQueue), crate::RequestDeviceError> {
     result
-        .map(|js_value| {
-            let device = webgpu_sys::GpuDevice::from(js_value);
+        .map(|device| {
             let queue = device.queue();
+
+            // A `GPUDevice` is the first point at which we can empirically probe
+            // which canvas formats this browser actually supports (see
+            // `probe_rgba16float_canvas_support`). Run it once here so that
+            // `Surface::get_capabilities` can report `Rgba16Float` truthfully.
+            rgba16float_probe::probe_rgba16float_canvas_support(&device);
+
+            let queue = WebQueue {
+                inner: queue,
+                ident: crate::cmp::Identifier::create(),
+            };
 
             (
                 WebDevice {
                     inner: device,
                     ident: crate::cmp::Identifier::create(),
                     error_scope_count: Rc::new(Cell::new(0)),
+                    uncaptured_error_listener: Rc::new(RefCell::new(None)),
+                    cached_properties: Rc::new(CachedProperties::default()),
+                    queue: queue.clone(),
                 }
                 .into(),
-                WebQueue {
-                    inner: queue,
-                    ident: crate::cmp::Identifier::create(),
-                }
-                .into(),
+                queue.into(),
             )
         })
         .map_err(|error_value| crate::RequestDeviceError {
@@ -995,18 +1019,14 @@ fn future_request_device(
         })
 }
 
-fn future_pop_error_scope(result: JsFutureResult) -> Option<crate::Error> {
-    match result {
-        Ok(js_value) if js_value.is_object() => {
-            let js_error = wasm_bindgen::JsCast::dyn_into(js_value).unwrap();
-            Some(crate::Error::from_js(js_error))
-        }
-        _ => None,
-    }
+fn future_pop_error_scope(
+    result: Result<js_sys::JsNullable<webgpu_sys::GpuError>, wasm_bindgen::JsValue>,
+) -> Option<crate::Error> {
+    Some(error_from_js(result.ok()?.into_option()?.into()))
 }
 
 fn future_compilation_info(
-    result: JsFutureResult,
+    result: Result<webgpu_sys::GpuCompilationInfo, wasm_bindgen::JsValue>,
     base_compilation_info: &WebShaderCompilationInfo,
 ) -> crate::CompilationInfo {
     let base_messages = match base_compilation_info {
@@ -1017,17 +1037,13 @@ fn future_compilation_info(
     };
 
     let messages = match result {
-        Ok(js_value) => {
-            let info = webgpu_sys::GpuCompilationInfo::from(js_value);
-            base_messages
-                .chain(info.messages().into_iter().map(|message| {
-                    crate::CompilationMessage::from_js(
-                        webgpu_sys::GpuCompilationMessage::from(message),
-                        base_compilation_info,
-                    )
-                }))
-                .collect()
-        }
+        Ok(info) => base_messages
+            .chain(
+                info.messages()
+                    .into_iter()
+                    .map(|message| compilation_message_from_js(message, base_compilation_info)),
+            )
+            .collect(),
         Err(_v) => base_messages
             .chain(core::iter::once(crate::CompilationMessage {
                 message: "Getting compilation info failed".to_string(),
@@ -1042,8 +1058,12 @@ fn future_compilation_info(
 
 /// Calls `callback(success_value)` when the promise completes successfully, calls `callback(failure_value)`
 /// when the promise completes unsuccessfully.
-fn register_then_closures<F, T>(promise: &Promise, callback: F, success_value: T, failure_value: T)
-where
+fn register_then_closures<F, T>(
+    promise: &Promise<js_sys::Undefined>,
+    callback: F,
+    success_value: T,
+    failure_value: T,
+) where
     F: FnOnce(T) + 'static,
     T: 'static,
 {
@@ -1060,12 +1080,14 @@ where
 
     let rc_callback_clone1 = rc_callback.clone();
     let rc_callback_clone2 = rc_callback.clone();
+
     let closure_success = wasm_bindgen::closure::Closure::once(move |_| {
         let (success_closure, rejection_closure, callback) =
             rc_callback_clone1.borrow_mut().take().unwrap();
         callback(success_value);
         // drop the closures, including ourselves, which will free any captured memory.
         drop((success_closure, rejection_closure));
+        Ok(())
     });
     let closure_rejected = wasm_bindgen::closure::Closure::once(move |_| {
         let (success_closure, rejection_closure, callback) =
@@ -1073,11 +1095,12 @@ where
         callback(failure_value);
         // drop the closures, including ourselves, which will free any captured memory.
         drop((success_closure, rejection_closure));
+        Ok(())
     });
 
     // Calling then before setting the value in the Rc seems like a race, but it isn't
     // because the promise callback will run on this thread, so there is no race.
-    let _ = promise.then2(&closure_success, &closure_rejected);
+    let _ = promise.then_with_reject(&closure_success, &closure_rejected);
 
     *rc_callback.borrow_mut() = Some((closure_success, closure_rejected, callback));
 }
@@ -1120,16 +1143,19 @@ impl ContextWebGpu {
             }
         };
 
-        // Not returning this error because it is a type error that shouldn't happen unless
-        // the browser, JS builtin objects, or wasm bindings are misbehaving somehow.
-        let context: webgpu_sys::GpuCanvasContext = context
-            .dyn_into()
-            .expect("canvas context is not a GPUCanvasContext");
+        /* Use unchecked_into instead of dyn_into: the instanceof check that dyn_into
+         * performs for GpuCanvasContext fails in some wasm-bindgen configurations even
+         * when the object is correct (e.g. certain browser extensions or cross-realm
+         * scenarios interfere with the JS prototype chain). getContext("webgpu") already
+         * guarantees the returned object is a GPUCanvasContext when it succeeds, so the
+         * instanceof check is redundant and only causes spurious surface creation errors. */
+        let context: webgpu_sys::GpuCanvasContext = context.unchecked_into();
 
         Ok(WebSurface {
             gpu: self.gpu.clone(),
             context,
             canvas,
+            configure_failed: Cell::new(false),
             ident: crate::cmp::Identifier::create(),
         }
         .into())
@@ -1191,11 +1217,22 @@ pub fn get_browser_gpu_property(
     Ok(DefinedNonNullJsValue::new(maybe_undefined_gpu))
 }
 
+/// Cached Rust values for WebGPU adapter or device properties.
+/// Avoids repeated JavaScript property reads and conversions on subsequent queries.
+#[derive(Debug, Default)]
+struct CachedProperties {
+    features: OnceCell<crate::Features>,
+    limits: OnceCell<crate::Limits>,
+    adapter_info: OnceCell<crate::AdapterInfo>,
+}
+
 #[derive(Debug, Clone)]
 pub struct WebAdapter {
     pub(crate) inner: webgpu_sys::GpuAdapter,
     /// Unique identifier for this Adapter.
     ident: crate::cmp::Identifier,
+    /// Cached Rust values for the adapter's properties.
+    cached_properties: Rc<CachedProperties>,
 }
 
 #[derive(Debug, Clone)]
@@ -1205,6 +1242,13 @@ pub struct WebDevice {
     ident: crate::cmp::Identifier,
     /// Current number of error scopes that have been pushed on the device.
     error_scope_count: Rc<Cell<u32>>,
+    /// The `uncapturederror` listener currently registered on the device, so
+    /// that setting a new handler can unregister the previous one.
+    uncaptured_error_listener: Rc<RefCell<Option<js_sys::Function>>>,
+    /// Cached Rust values for the device's properties.
+    cached_properties: Rc<CachedProperties>,
+    /// The default queue associated with this device.
+    queue: WebQueue,
 }
 
 #[derive(Debug, Clone)]
@@ -1259,11 +1303,13 @@ struct WebBufferMapState {
 #[derive(Debug, Clone)]
 pub struct WebBuffer {
     /// The associated GPU buffer.
-    inner: webgpu_sys::GpuBuffer,
+    pub(crate) inner: webgpu_sys::GpuBuffer,
     /// The mapped array buffer and mapped range.
     mapping: Rc<RefCell<WebBufferMapState>>,
     /// Unique identifier for this Buffer.
     ident: crate::cmp::Identifier,
+    size: wgt::BufferAddress,
+    usage: wgt::BufferUsages,
 }
 
 impl WebBuffer {
@@ -1276,26 +1322,34 @@ impl WebBuffer {
                 range: 0..desc.size,
             })),
             ident: crate::cmp::Identifier::create(),
+            size: desc.size,
+            usage: desc.usage,
         }
     }
 
     /// Obtains a reference to the re-usable buffer mapping as a Javascript array view.
-    fn get_mapped_range(&self, sub_range: Range<wgt::BufferAddress>) -> js_sys::Uint8Array {
+    fn get_mapped_range(
+        &self,
+        sub_range: Range<wgt::BufferAddress>,
+    ) -> Result<js_sys::Uint8Array, crate::MapRangeError> {
         let mut mapping = self.mapping.borrow_mut();
         let range = mapping.range.clone();
-        let array_buffer = mapping.mapped_buffer.get_or_insert_with(|| {
-            self.inner
+        if mapping.mapped_buffer.is_none() {
+            let buffer = self
+                .inner
                 .get_mapped_range_with_f64_and_f64(
                     range.start as f64,
                     (range.end - range.start) as f64,
                 )
-                .unwrap()
-        });
-        js_sys::Uint8Array::new_with_byte_offset_and_length(
+                .map_err(|e| crate::MapRangeError(format!("{e:?}")))?;
+            mapping.mapped_buffer = Some(buffer);
+        }
+        let array_buffer = mapping.mapped_buffer.as_ref().unwrap();
+        Ok(js_sys::Uint8Array::new_with_byte_offset_and_length(
             array_buffer,
             (sub_range.start - range.start) as u32,
             (sub_range.end - sub_range.start) as u32,
-        )
+        ))
     }
 
     /// Sets the range of the buffer which is presently mapped.
@@ -1307,12 +1361,38 @@ impl WebBuffer {
 #[derive(Debug, Clone)]
 pub struct WebTexture {
     pub(crate) inner: webgpu_sys::GpuTexture,
+    /// Lifetime management for the underlying `GpuTexture`.
+    ///
+    /// - `None` means wgpu owns the handle: [`Self::destroy`] forwards to
+    ///   `GpuTexture.destroy()`. (This is the case for textures created via
+    ///   `device.createTexture` or `surface.getCurrentTexture`.)
+    /// - `Some(_)` means the handle is externally owned (wrapped via
+    ///   [`WebDevice::wrap_external_texture`]). `destroy()` is a no-op, and
+    ///   the wrapped [`DropCallback`], if any, fires when the last clone of
+    ///   this `WebTexture` is dropped, signalling that wgpu is done with the
+    ///   handle.
+    drop_guard: Option<Rc<DropGuard>>,
     /// Unique identifier for this Texture.
     ident: crate::cmp::Identifier,
+    desc: crate::TextureDescriptor<'static>,
+}
+
+/// A video source for [`Device::import_external_texture`].
+///
+/// This is the `source` of a WebGPU `GPUExternalTextureDescriptor`.
+///
+/// [`Device::import_external_texture`]: crate::Device::import_external_texture
+#[derive(Debug, Clone)]
+pub enum ExternalTextureSource {
+    /// An `HTMLVideoElement`.
+    HtmlVideoElement(web_sys::HtmlVideoElement),
+    /// A WebCodecs `VideoFrame`.
+    VideoFrame(web_sys::VideoFrame),
 }
 
 #[derive(Debug, Clone)]
 pub struct WebExternalTexture {
+    pub(crate) inner: webgpu_sys::GpuExternalTexture,
     /// Unique identifier for this ExternalTexture.
     ident: crate::cmp::Identifier,
 }
@@ -1334,6 +1414,8 @@ pub struct WebQuerySet {
     pub(crate) inner: webgpu_sys::GpuQuerySet,
     /// Unique identifier for this QuerySet.
     ident: crate::cmp::Identifier,
+    ty: wgt::QueryType,
+    count: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1356,6 +1438,12 @@ pub struct WebComputePipeline {
     /// Unique identifier for this ComputePipeline.
     ident: crate::cmp::Identifier,
 }
+
+#[derive(Debug, Clone)]
+pub struct WebRayTracingPipeline {
+    /// Unique identifier for this RayTracingPipeline.
+    ident: crate::cmp::Identifier,
+} // no ray tracing pipelines on web
 
 #[derive(Debug, Clone)]
 pub struct WebPipelineCache {
@@ -1384,6 +1472,12 @@ pub struct WebRenderPassEncoder {
     ident: crate::cmp::Identifier,
 }
 
+#[derive(Debug, Clone)]
+pub struct WebRayTracingPassEncoder {
+    /// Unique identifier for this RayTracingPassEncoder.
+    ident: crate::cmp::Identifier,
+} // no ray tracing pipelines on web
+
 #[derive(Debug)]
 pub struct WebCommandBuffer {
     pub(crate) inner: webgpu_sys::GpuCommandBuffer,
@@ -1410,6 +1504,15 @@ pub struct WebSurface {
     gpu: Option<DefinedNonNullJsValue<webgpu_sys::Gpu>>,
     canvas: Canvas,
     context: webgpu_sys::GpuCanvasContext,
+    /// Set when the most recent [`configure`](Self::configure) call failed, e.g.
+    /// because the browser rejected the requested canvas format. While set,
+    /// `get_current_texture` reports [`SurfaceStatus::Lost`] instead of letting
+    /// the JS exception turn into a panic — there is no `catch_unwind` on wasm,
+    /// so a panic would be an uncatchable abort the application cannot recover
+    /// from.
+    ///
+    /// [`SurfaceStatus::Lost`]: crate::SurfaceStatus::Lost
+    configure_failed: Cell<bool>,
     /// Unique identifier for this Surface.
     ident: crate::cmp::Identifier,
 }
@@ -1457,10 +1560,12 @@ impl_send_sync!(WebQuerySet);
 impl_send_sync!(WebPipelineLayout);
 impl_send_sync!(WebRenderPipeline);
 impl_send_sync!(WebComputePipeline);
+impl_send_sync!(WebRayTracingPipeline);
 impl_send_sync!(WebPipelineCache);
 impl_send_sync!(WebCommandEncoder);
 impl_send_sync!(WebComputePassEncoder);
 impl_send_sync!(WebRenderPassEncoder);
+impl_send_sync!(WebRayTracingPassEncoder);
 impl_send_sync!(WebCommandBuffer);
 impl_send_sync!(WebRenderBundleEncoder);
 impl_send_sync!(WebRenderBundle);
@@ -1487,11 +1592,13 @@ crate::cmp::impl_eq_ord_hash_proxy!(WebQuerySet => .ident);
 crate::cmp::impl_eq_ord_hash_proxy!(WebPipelineLayout => .ident);
 crate::cmp::impl_eq_ord_hash_proxy!(WebRenderPipeline => .ident);
 crate::cmp::impl_eq_ord_hash_proxy!(WebComputePipeline => .ident);
+crate::cmp::impl_eq_ord_hash_proxy!(WebRayTracingPipeline => .ident);
 crate::cmp::impl_eq_ord_hash_proxy!(WebPipelineCache => .ident);
 crate::cmp::impl_eq_ord_hash_proxy!(WebCommandEncoder => .ident);
 crate::cmp::impl_eq_ord_hash_proxy!(WebComputePassEncoder => .ident);
 crate::cmp::impl_eq_ord_hash_proxy!(WebRenderPassEncoder => .ident);
 crate::cmp::impl_eq_ord_hash_proxy!(WebCommandBuffer => .ident);
+crate::cmp::impl_eq_ord_hash_proxy!(WebRayTracingPassEncoder => .ident);
 crate::cmp::impl_eq_ord_hash_proxy!(WebRenderBundleEncoder => .ident);
 crate::cmp::impl_eq_ord_hash_proxy!(WebRenderBundle => .ident);
 crate::cmp::impl_eq_ord_hash_proxy!(WebSurface => .ident);
@@ -1659,6 +1766,12 @@ impl dispatch::InstanceInterface for ContextWebGpu {
                     "pointer_composite_access" => {
                         Some(crate::WgslLanguageFeatures::PointerCompositeAccess)
                     }
+                    "immediate_address_space" => {
+                        Some(crate::WgslLanguageFeatures::ImmediateAddressSpace)
+                    }
+                    "texture_and_sampler_let" => {
+                        Some(crate::WgslLanguageFeatures::TextureAndSamplerLet)
+                    }
                     _ => None,
                 })
                 .for_each(|wlf| {
@@ -1689,21 +1802,45 @@ impl dispatch::AdapterInterface for WebAdapter {
         let required_limits = map_js_sys_limits(&desc.required_limits);
         mapped_desc.set_required_limits(&required_limits);
 
-        let required_features = FEATURES_MAPPING
+        // Note that `ALLOWED_ON_WEB_BACKEND` may include bits in `FeaturesWGPU` for
+        // standards-track features that have not yet been migrated to `FeaturesWebGPU`.
+        let blocked_features = wgt::Features::ALLOWED_ON_WEB_BACKEND.complement();
+        let required_features = match desc
+            .required_features
             .iter()
-            .copied()
-            .flat_map(|(flag, value)| {
-                if desc.required_features.contains(flag) {
-                    Some(JsValue::from(value))
+            .map(|feat| {
+                let name = feat.as_str().unwrap();
+                if feat.intersects(blocked_features) {
+                    Err(crate::RequestDeviceError {
+                        inner: crate::RequestDeviceErrorKind::WebGpu(format!(
+                            "Requested unsupported feature `{name}`. \
+                            This feature is unsupported by the WebGPU backend, even \
+                            if the underlying implementation supports it."
+                        )),
+                    })
                 } else {
-                    None
+                    // Any other name is handed to the implementation, which rejects the
+                    // features it does not support.
+                    Ok(js_sys::JsString::from(name))
                 }
             })
-            .collect::<js_sys::Array>();
+            .collect::<Result<Vec<js_sys::JsString>, _>>()
+        {
+            Ok(features) => features,
+            Err(err) => {
+                return Box::pin(core::future::ready(Err(err)));
+            }
+        };
         mapped_desc.set_required_features(&required_features);
 
         if let Some(label) = desc.label {
             mapped_desc.set_label(label);
+        }
+
+        if let Some(default_queue_label) = desc.default_queue.label {
+            let default_queue_desc = webgpu_sys::GpuQueueDescriptor::new();
+            default_queue_desc.set_label(default_queue_label);
+            mapped_desc.set_default_queue(&default_queue_desc);
         }
 
         let device_promise = self.inner.request_device_with_descriptor(&mapped_desc);
@@ -1720,11 +1857,28 @@ impl dispatch::AdapterInterface for WebAdapter {
     }
 
     fn features(&self) -> crate::Features {
-        map_wgt_features(self.inner.features())
+        // We generally want to expose WebGPU features offered by the underlying
+        // implementation if we know about them, and not if we don't (because in that case
+        // we don't know if changes are needed in the WebGPU backend to correctly pass them
+        // through). Cleared bits in the `ALLOWED_ON_WEB_BACKEND` mask specify individual
+        // features that should never be exposed by the WebGPU backend regardless of
+        // underlying support. This may be appropriate in cases where missing logic in the
+        // WebGPU backend means the feature will not work via `wgpu` even though it is
+        // supported by the underlying backend, or where there is concern about interactions
+        // or confusion with `wgpu` native features having subtly different API or behavior.
+        //
+        // Note that `ALLOWED_ON_WEB_BACKEND` may include bits in `FeaturesWGPU` for
+        // standards-track features that have not yet been migrated to `FeaturesWebGPU`.
+        *self.cached_properties.features.get_or_init(|| {
+            map_wgt_features(self.inner.features()) & wgt::Features::ALLOWED_ON_WEB_BACKEND
+        })
     }
 
     fn limits(&self) -> crate::Limits {
-        map_wgt_limits(self.inner.limits())
+        self.cached_properties
+            .limits
+            .get_or_init(|| map_wgt_limits(self.inner.limits()))
+            .clone()
     }
 
     fn downlevel_capabilities(&self) -> crate::DownlevelCapabilities {
@@ -1733,7 +1887,10 @@ impl dispatch::AdapterInterface for WebAdapter {
     }
 
     fn get_info(&self) -> crate::AdapterInfo {
-        map_adapter_info(&self.inner.info())
+        self.cached_properties
+            .adapter_info
+            .get_or_init(|| map_adapter_info(&self.inner.info()))
+            .clone()
     }
 
     fn get_texture_format_features(
@@ -1750,6 +1907,10 @@ impl dispatch::AdapterInterface for WebAdapter {
     fn cooperative_matrix_properties(&self) -> Vec<wgt::CooperativeMatrixProperties> {
         Vec::new()
     }
+
+    fn ray_tracing_invocation_reorder_mode(&self) -> wgt::RayTracingInvocationReorderMode {
+        wgt::RayTracingInvocationReorderMode::None
+    }
 }
 impl Drop for WebAdapter {
     fn drop(&mut self) {
@@ -1757,17 +1918,158 @@ impl Drop for WebAdapter {
     }
 }
 
+impl WebDevice {
+    /// Wrap a foreign `webgpu_sys::GpuTexture` (e.g. from a canvas `getCurrentTexture()`) as a
+    /// dispatch-level `WebTexture` without calling `device.createTexture(...)`.
+    ///
+    /// The resulting texture is *external*: its `destroy()` is a no-op, since
+    /// the JS handle's lifetime is the caller's responsibility.
+    ///
+    /// If `drop_callback` is `Some`, it fires when the last clone of the
+    /// returned `WebTexture` is dropped, signalling that wgpu is done with
+    /// the handle (e.g. so the caller can call `GpuTexture.destroy()`
+    /// themselves, release a pool slot, etc.).
+    ///
+    /// The caller is responsible for asserting that `texture` was produced by
+    /// the same underlying `GpuDevice` as `self`.
+    pub(crate) fn wrap_external_texture(
+        &self,
+        texture: webgpu_sys::GpuTexture,
+        desc: &crate::TextureDescriptor<'_>,
+        drop_callback: Option<DropCallback>,
+    ) -> dispatch::DispatchTexture {
+        WebTexture {
+            inner: texture,
+            drop_guard: Some(Rc::new(DropGuard::new(drop_callback))),
+            ident: crate::cmp::Identifier::create(),
+            desc: crate::TextureDescriptor {
+                label: None,
+                view_formats: &[],
+                ..desc.clone()
+            },
+        }
+        .into()
+    }
+
+    /// Import a video source as a `GPUExternalTexture`, without a copy.
+    ///
+    /// The browser performs the YCbCr-to-RGB conversion internally. The result is
+    /// valid only while the source is: a `VideoFrame` until it is closed, an
+    /// `HTMLVideoElement` for the current task.
+    pub(crate) fn import_external_texture(
+        &self,
+        source: &ExternalTextureSource,
+    ) -> dispatch::DispatchExternalTexture {
+        let descriptor = match source {
+            ExternalTextureSource::HtmlVideoElement(v) => {
+                webgpu_sys::GpuExternalTextureDescriptor::new(v)
+            }
+            ExternalTextureSource::VideoFrame(f) => {
+                webgpu_sys::GpuExternalTextureDescriptor::new_with_video_frame(f)
+            }
+        };
+        let inner = self
+            .inner
+            .import_external_texture(&descriptor)
+            .expect("importExternalTexture failed");
+        WebExternalTexture {
+            inner,
+            ident: crate::cmp::Identifier::create(),
+        }
+        .into()
+    }
+}
+
+#[cfg(feature = "glsl")]
+pub(crate) fn glsl_to_compilation_info(
+    value: naga::error::ShaderError<naga::front::glsl::ParseErrors>,
+) -> wgt::CompilationInfo {
+    use alloc::string::ToString;
+    let messages = value
+        .inner
+        .errors
+        .into_iter()
+        .map(|err| wgt::CompilationMessage {
+            message: err.to_string(),
+            message_type: wgt::CompilationMessageType::Error,
+            location: err.location(&value.source).map(naga_to_source_location),
+        })
+        .collect();
+    wgt::CompilationInfo { messages }
+}
+
+#[cfg(feature = "spirv")]
+pub(crate) fn spirv_to_compilation_info(
+    value: naga::error::ShaderError<naga::front::spv::Error>,
+) -> wgt::CompilationInfo {
+    use alloc::{string::ToString, vec};
+    wgt::CompilationInfo {
+        messages: vec![wgt::CompilationMessage {
+            message: value.to_string(),
+            message_type: wgt::CompilationMessageType::Error,
+            location: None,
+        }],
+    }
+}
+
+#[cfg(naga)]
+pub(crate) fn naga_to_compilation_info(
+    value: crate::naga::error::ShaderError<
+        crate::naga::WithSpan<crate::naga::valid::ValidationError>,
+    >,
+) -> wgt::CompilationInfo {
+    use alloc::{string::ToString, vec};
+    wgt::CompilationInfo {
+        messages: vec![wgt::CompilationMessage {
+            message: value.to_string(),
+            message_type: wgt::CompilationMessageType::Error,
+            location: value
+                .inner
+                .location(&value.source)
+                .map(naga_to_source_location),
+        }],
+    }
+}
+
+#[cfg(naga)]
+fn naga_to_source_location(value: crate::naga::SourceLocation) -> wgt::SourceLocation {
+    wgt::SourceLocation {
+        length: value.length,
+        offset: value.offset,
+        line_number: value.line_number,
+        line_position: value.line_position,
+    }
+}
+
 impl dispatch::DeviceInterface for WebDevice {
     fn features(&self) -> crate::Features {
-        map_wgt_features(self.inner.features())
+        *self
+            .cached_properties
+            .features
+            .get_or_init(|| map_wgt_features(self.inner.features()))
     }
 
     fn limits(&self) -> crate::Limits {
-        map_wgt_limits(self.inner.limits())
+        self.cached_properties
+            .limits
+            .get_or_init(|| map_wgt_limits(self.inner.limits()))
+            .clone()
+    }
+
+    fn is_surface_supported(&self, _surface: &dispatch::DispatchSurface) -> bool {
+        // All surfaces are inherently supported.
+        true
     }
 
     fn adapter_info(&self) -> crate::AdapterInfo {
-        map_adapter_info(&self.inner.adapter_info())
+        self.cached_properties
+            .adapter_info
+            .get_or_init(|| map_adapter_info(&self.inner.adapter_info()))
+            .clone()
+    }
+
+    fn queue(&self) -> dispatch::DispatchQueue {
+        self.queue.clone().into()
     }
 
     fn create_shader_module(
@@ -1789,7 +2091,7 @@ impl dispatch::DeviceInterface for WebDevice {
                 spv_parser
                     .parse()
                     .map_err(|inner| {
-                        crate::CompilationInfo::from(naga::error::ShaderError {
+                        spirv_to_compilation_info(naga::error::ShaderError {
                             source: String::new(),
                             label: desc.label.map(|s| s.to_string()),
                             inner: Box::new(inner),
@@ -1826,7 +2128,7 @@ impl dispatch::DeviceInterface for WebDevice {
                 parser
                     .parse(&options, shader)
                     .map_err(|inner| {
-                        crate::CompilationInfo::from(naga::error::ShaderError {
+                        glsl_to_compilation_info(naga::error::ShaderError {
                             source: shader.to_string(),
                             label: desc.label.map(|s| s.to_string()),
                             inner: Box::new(inner),
@@ -1879,10 +2181,10 @@ impl dispatch::DeviceInterface for WebDevice {
             let mut validator =
                 valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::all());
             let module_info = validator.validate(module).map_err(|err| {
-                crate::CompilationInfo::from(naga::error::ShaderError {
+                naga_to_compilation_info(naga::error::ShaderError {
                     source: source.to_string(),
                     label: desc.label.map(|s| s.to_string()),
-                    inner: Box::new(err),
+                    inner: err,
                 })
             })?;
 
@@ -1959,8 +2261,11 @@ impl dispatch::DeviceInterface for WebDevice {
             .entries
             .iter()
             .map(|bind| {
-                let mapped_entry =
-                    webgpu_sys::GpuBindGroupLayoutEntry::new(bind.binding, bind.visibility.bits());
+                assert!(bind.visibility.features_wgpu.is_empty());
+                let mapped_entry = webgpu_sys::GpuBindGroupLayoutEntry::new(
+                    bind.binding,
+                    bind.visibility.features_webgpu.bits(),
+                );
 
                 match bind.ty {
                     wgt::BindingType::Buffer {
@@ -1971,7 +2276,7 @@ impl dispatch::DeviceInterface for WebDevice {
                         let buffer = webgpu_sys::GpuBufferBindingLayout::new();
                         buffer.set_has_dynamic_offset(has_dynamic_offset);
                         if let Some(size) = min_binding_size {
-                            buffer.set_min_binding_size(size.get() as f64);
+                            buffer.set_min_binding_size_f64(size.get() as f64);
                         }
                         buffer.set_type(match ty {
                             wgt::BufferBindingType::Uniform => {
@@ -2050,7 +2355,7 @@ impl dispatch::DeviceInterface for WebDevice {
 
                 mapped_entry
             })
-            .collect::<js_sys::Array>();
+            .collect::<Vec<webgpu_sys::GpuBindGroupLayoutEntry>>();
 
         let mapped_desc = webgpu_sys::GpuBindGroupLayoutDescriptor::new(&mapped_bindings);
         if let Some(label) = desc.label {
@@ -2072,53 +2377,59 @@ impl dispatch::DeviceInterface for WebDevice {
         let mapped_entries = desc
             .entries
             .iter()
-            .map(|binding| {
-                let mapped_resource = match binding.resource {
-                    crate::BindingResource::Buffer(crate::BufferBinding {
-                        buffer,
-                        offset,
-                        size,
-                    }) => {
-                        let buffer = buffer.inner.as_webgpu();
-                        let mapped_buffer_binding =
-                            webgpu_sys::GpuBufferBinding::new(&buffer.inner);
-                        mapped_buffer_binding.set_offset(offset as f64);
-                        if let Some(s) = size {
-                            mapped_buffer_binding.set_size(s.get() as f64);
-                        }
-                        JsValue::from(mapped_buffer_binding)
+            .map(|binding| match binding.resource {
+                crate::BindingResource::Buffer(crate::BufferBinding {
+                    buffer,
+                    offset,
+                    size,
+                }) => {
+                    let buffer = buffer.inner.as_webgpu();
+                    let mapped_buffer_binding = webgpu_sys::GpuBufferBinding::new(&buffer.inner);
+                    mapped_buffer_binding.set_offset_f64(offset as f64);
+                    if let Some(s) = size {
+                        mapped_buffer_binding.set_size_f64(s.get() as f64);
                     }
-                    crate::BindingResource::BufferArray(..) => {
-                        panic!("Web backend does not support arrays of buffers")
-                    }
-                    crate::BindingResource::Sampler(sampler) => {
-                        let sampler = &sampler.inner.as_webgpu().inner;
-                        JsValue::from(sampler)
-                    }
-                    crate::BindingResource::SamplerArray(..) => {
-                        panic!("Web backend does not support arrays of samplers")
-                    }
-                    crate::BindingResource::TextureView(texture_view) => {
-                        let texture_view = &texture_view.inner.as_webgpu().inner;
-                        JsValue::from(texture_view)
-                    }
-                    crate::BindingResource::TextureViewArray(..) => {
-                        panic!("Web backend does not support BINDING_INDEXING extension")
-                    }
-                    crate::BindingResource::AccelerationStructure(_) => {
-                        unimplemented!("Raytracing not implemented for web")
-                    }
-                    crate::BindingResource::AccelerationStructureArray(_) => {
-                        unimplemented!("Raytracing not implemented for web")
-                    }
-                    crate::BindingResource::ExternalTexture(_) => {
-                        unimplemented!("ExternalTexture not implemented for web")
-                    }
-                };
 
-                webgpu_sys::GpuBindGroupEntry::new(binding.binding, &mapped_resource)
+                    webgpu_sys::GpuBindGroupEntry::new_with_gpu_buffer_binding(
+                        binding.binding,
+                        &mapped_buffer_binding,
+                    )
+                }
+                crate::BindingResource::BufferArray(..) => {
+                    panic!("Web backend does not support arrays of buffers")
+                }
+                crate::BindingResource::Sampler(sampler) => {
+                    let sampler = &sampler.inner.as_webgpu().inner;
+                    webgpu_sys::GpuBindGroupEntry::new(binding.binding, sampler)
+                }
+                crate::BindingResource::SamplerArray(..) => {
+                    panic!("Web backend does not support arrays of samplers")
+                }
+                crate::BindingResource::TextureView(texture_view) => {
+                    let texture_view = &texture_view.inner.as_webgpu().inner;
+                    webgpu_sys::GpuBindGroupEntry::new_with_gpu_texture_view(
+                        binding.binding,
+                        texture_view,
+                    )
+                }
+                crate::BindingResource::TextureViewArray(..) => {
+                    panic!("Web backend does not support BINDING_INDEXING extension")
+                }
+                crate::BindingResource::AccelerationStructure(_) => {
+                    unimplemented!("Raytracing not implemented for web")
+                }
+                crate::BindingResource::AccelerationStructureArray(_) => {
+                    unimplemented!("Raytracing not implemented for web")
+                }
+                crate::BindingResource::ExternalTexture(external_texture) => {
+                    let external_texture = &external_texture.inner.as_webgpu().inner;
+                    webgpu_sys::GpuBindGroupEntry::new_with_gpu_external_texture(
+                        binding.binding,
+                        external_texture,
+                    )
+                }
             })
-            .collect::<js_sys::Array>();
+            .collect::<Vec<webgpu_sys::GpuBindGroupEntry>>();
 
         let bgl = &desc.layout.inner.as_webgpu().inner;
         let mapped_desc = webgpu_sys::GpuBindGroupDescriptor::new(&mapped_entries, bgl);
@@ -2138,15 +2449,14 @@ impl dispatch::DeviceInterface for WebDevice {
         &self,
         desc: &crate::PipelineLayoutDescriptor<'_>,
     ) -> dispatch::DispatchPipelineLayout {
-        let null = wasm_bindgen::JsValue::NULL;
         let temp_layouts = desc
             .bind_group_layouts
             .iter()
             .map(|bgl| match bgl {
-                Some(bgl) => bgl.inner.as_webgpu().inner.as_ref(),
-                None => &null,
+                Some(bgl) => js_sys::JsNullable::wrap(bgl.inner.as_webgpu().inner.clone()),
+                None => js_sys::JsNullable::new(),
             })
-            .collect::<js_sys::Array>();
+            .collect::<Vec<js_sys::JsNullable<webgpu_sys::GpuBindGroupLayout>>>();
         let mapped_desc = webgpu_sys::GpuPipelineLayoutDescriptor::new(&temp_layouts);
         if let Some(label) = desc.label {
             mapped_desc.set_label(label);
@@ -2179,41 +2489,43 @@ impl dispatch::DeviceInterface for WebDevice {
             .vertex
             .buffers
             .iter()
-            .map(|vbuf| {
-                let mapped_attributes = vbuf
-                    .attributes
-                    .iter()
-                    .map(|attr| {
-                        webgpu_sys::GpuVertexAttribute::new(
-                            map_vertex_format(attr.format),
-                            attr.offset as f64,
-                            attr.shader_location,
-                        )
-                    })
-                    .collect::<js_sys::Array>();
+            .map(|vbuf| match vbuf {
+                Some(vbuf) => {
+                    let mapped_attributes = vbuf
+                        .attributes
+                        .iter()
+                        .map(|attr| {
+                            webgpu_sys::GpuVertexAttribute::new_with_f64(
+                                map_vertex_format(attr.format),
+                                attr.offset as f64,
+                                attr.shader_location,
+                            )
+                        })
+                        .collect::<Vec<webgpu_sys::GpuVertexAttribute>>();
 
-                let mapped_vbuf = webgpu_sys::GpuVertexBufferLayout::new(
-                    vbuf.array_stride as f64,
-                    &mapped_attributes,
-                );
-                mapped_vbuf.set_step_mode(map_vertex_step_mode(vbuf.step_mode));
-                mapped_vbuf
+                    let mapped_vbuf = webgpu_sys::GpuVertexBufferLayout::new_with_f64(
+                        vbuf.array_stride as f64,
+                        &mapped_attributes,
+                    );
+                    mapped_vbuf.set_step_mode(map_vertex_step_mode(vbuf.step_mode));
+                    js_sys::JsNullable::wrap(mapped_vbuf)
+                }
+                None => js_sys::JsNullable::new(),
             })
-            .collect::<js_sys::Array>();
+            .collect::<Vec<js_sys::JsNullable<webgpu_sys::GpuVertexBufferLayout>>>();
 
         mapped_vertex_state.set_buffers(&buffers);
 
-        let auto_layout = wasm_bindgen::JsValue::from(webgpu_sys::GpuAutoLayoutMode::Auto);
-        let mapped_desc = webgpu_sys::GpuRenderPipelineDescriptor::new(
-            &match desc.layout {
-                Some(layout) => {
-                    let layout = &layout.inner.as_webgpu().inner;
-                    JsValue::from(layout)
-                }
-                None => auto_layout,
-            },
-            &mapped_vertex_state,
-        );
+        let mapped_desc = match desc.layout {
+            Some(layout) => webgpu_sys::GpuRenderPipelineDescriptor::new(
+                &layout.inner.as_webgpu().inner,
+                &mapped_vertex_state,
+            ),
+            None => webgpu_sys::GpuRenderPipelineDescriptor::new_with_gpu_auto_layout_mode(
+                webgpu_sys::GpuAutoLayoutMode::Auto,
+                &mapped_vertex_state,
+            ),
+        };
 
         if let Some(label) = desc.label {
             mapped_desc.set_label(label);
@@ -2239,11 +2551,11 @@ impl dispatch::DeviceInterface for WebDevice {
                             mapped_color_state.set_blend(&mapped_blend_state);
                         }
                         mapped_color_state.set_write_mask(target.write_mask.bits());
-                        wasm_bindgen::JsValue::from(mapped_color_state)
+                        js_sys::JsNullable::wrap(mapped_color_state)
                     }
-                    None => wasm_bindgen::JsValue::null(),
+                    None => js_sys::JsNullable::new(),
                 })
-                .collect::<js_sys::Array>();
+                .collect::<Vec<js_sys::JsNullable<webgpu_sys::GpuColorTargetState>>>();
             let module = frag.module.inner.as_webgpu();
             let mapped_fragment_desc = webgpu_sys::GpuFragmentState::new(&module.module, &targets);
             insert_constants_map(&mapped_fragment_desc, frag.compilation_options.constants);
@@ -2289,17 +2601,17 @@ impl dispatch::DeviceInterface for WebDevice {
         if let Some(ep) = desc.entry_point {
             mapped_compute_stage.set_entry_point(ep);
         }
-        let auto_layout = wasm_bindgen::JsValue::from(webgpu_sys::GpuAutoLayoutMode::Auto);
-        let mapped_desc = webgpu_sys::GpuComputePipelineDescriptor::new(
-            &match desc.layout {
-                Some(layout) => {
-                    let layout = &layout.inner.as_webgpu().inner;
-                    JsValue::from(layout)
-                }
-                None => auto_layout,
-            },
-            &mapped_compute_stage,
-        );
+        let mapped_desc = match desc.layout {
+            Some(layout) => webgpu_sys::GpuComputePipelineDescriptor::new(
+                &layout.inner.as_webgpu().inner,
+                &mapped_compute_stage,
+            ),
+            None => webgpu_sys::GpuComputePipelineDescriptor::new_with_gpu_auto_layout_mode(
+                webgpu_sys::GpuAutoLayoutMode::Auto,
+                &mapped_compute_stage,
+            ),
+        };
+
         if let Some(label) = desc.label {
             mapped_desc.set_label(label);
         }
@@ -2313,6 +2625,13 @@ impl dispatch::DeviceInterface for WebDevice {
         .into()
     }
 
+    fn create_ray_tracing_pipeline(
+        &self,
+        _desc: &crate::RayTracingPipelineDescriptor<'_>,
+    ) -> dispatch::DispatchRayTracingPipeline {
+        unimplemented!("ray tracing is not on the web.")
+    }
+
     unsafe fn create_pipeline_cache(
         &self,
         _desc: &crate::PipelineCacheDescriptor<'_>,
@@ -2324,7 +2643,11 @@ impl dispatch::DeviceInterface for WebDevice {
     }
 
     fn create_buffer(&self, desc: &crate::BufferDescriptor<'_>) -> dispatch::DispatchBuffer {
-        let mapped_desc = webgpu_sys::GpuBufferDescriptor::new(desc.size as f64, desc.usage.bits());
+        assert!(desc.usage.buffer_usages_wgpu.is_empty());
+        let mapped_desc = webgpu_sys::GpuBufferDescriptor::new_with_f64(
+            desc.size as f64,
+            desc.usage.buffer_usages_webgpu.bits(),
+        );
         mapped_desc.set_mapped_at_creation(desc.mapped_at_creation);
         if let Some(label) = desc.label {
             mapped_desc.set_label(label);
@@ -2333,10 +2656,10 @@ impl dispatch::DeviceInterface for WebDevice {
     }
 
     fn create_texture(&self, desc: &crate::TextureDescriptor<'_>) -> dispatch::DispatchTexture {
-        let mapped_desc = webgpu_sys::GpuTextureDescriptor::new(
+        let mapped_desc = webgpu_sys::GpuTextureDescriptor::new_with_gpu_extent_3d_dict(
             map_texture_format(desc.format),
             &map_extent_3d(desc.size),
-            (desc.usage - crate::TextureUsages::TRANSIENT).bits(),
+            desc.usage.bits(),
         );
         if let Some(label) = desc.label {
             mapped_desc.set_label(label);
@@ -2347,14 +2670,24 @@ impl dispatch::DeviceInterface for WebDevice {
         let mapped_view_formats = desc
             .view_formats
             .iter()
-            .map(|format| JsValue::from(map_texture_format(*format)))
-            .collect::<js_sys::Array>();
+            .map(|format| {
+                wasm_bindgen::JsValue::from(map_texture_format(*format))
+                    .dyn_into::<js_sys::JsString>()
+                    .unwrap()
+            })
+            .collect::<Vec<js_sys::JsString>>();
         mapped_desc.set_view_formats(&mapped_view_formats);
 
         let texture = self.inner.create_texture(&mapped_desc).unwrap();
         WebTexture {
             inner: texture,
+            drop_guard: None,
             ident: crate::cmp::Identifier::create(),
+            desc: crate::TextureDescriptor {
+                label: None,
+                view_formats: &[],
+                ..desc.clone()
+            },
         }
         .into()
     }
@@ -2364,7 +2697,11 @@ impl dispatch::DeviceInterface for WebDevice {
         _desc: &crate::ExternalTextureDescriptor<'_>,
         _planes: &[&crate::TextureView],
     ) -> dispatch::DispatchExternalTexture {
-        unimplemented!("ExternalTexture not implemented for web");
+        // The browser builds external textures from a video source, not from
+        // plane textures. Use `Device::import_external_texture` on this backend.
+        unimplemented!(
+            "plane-based external textures are unsupported on WebGPU; use Device::import_external_texture"
+        );
     }
 
     fn create_blas(
@@ -2422,6 +2759,8 @@ impl dispatch::DeviceInterface for WebDevice {
         WebQuerySet {
             inner: query_set,
             ident: crate::cmp::Identifier::create(),
+            ty: desc.ty,
+            count: desc.count,
         }
         .into()
     }
@@ -2454,10 +2793,14 @@ impl dispatch::DeviceInterface for WebDevice {
             .color_formats
             .iter()
             .map(|cf| match cf {
-                Some(cf) => wasm_bindgen::JsValue::from(map_texture_format(*cf)),
-                None => wasm_bindgen::JsValue::null(),
+                Some(cf) => js_sys::JsNullable::wrap(
+                    wasm_bindgen::JsValue::from(map_texture_format(*cf))
+                        .dyn_into::<js_sys::JsString>()
+                        .unwrap(),
+                ),
+                None => js_sys::JsNullable::new(),
             })
-            .collect::<js_sys::Array>();
+            .collect::<Vec<js_sys::JsNullable<js_sys::JsString>>>();
         let mapped_desc = webgpu_sys::GpuRenderBundleEncoderDescriptor::new(&mapped_color_formats);
         if let Some(label) = desc.label {
             mapped_desc.set_label(label);
@@ -2482,8 +2825,7 @@ impl dispatch::DeviceInterface for WebDevice {
     }
 
     fn set_device_lost_callback(&self, device_lost_callback: dispatch::BoxDeviceLostCallback) {
-        let closure = Closure::once(move |info: JsValue| {
-            let info = info.dyn_into::<webgpu_sys::GpuDeviceLostInfo>().unwrap();
+        let closure = Closure::once(move |info: webgpu_sys::GpuDeviceLostInfo| {
             device_lost_callback(
                 match info.reason() {
                     webgpu_sys::GpuDeviceLostReason::Destroyed => {
@@ -2503,11 +2845,30 @@ impl dispatch::DeviceInterface for WebDevice {
 
     fn on_uncaptured_error(&self, handler: Arc<dyn crate::UncapturedErrorHandler>) {
         let f = Closure::wrap(Box::new(move |event: webgpu_sys::GpuUncapturedErrorEvent| {
-            let error = crate::Error::from_js(event.error().value_of());
+            let error = error_from_js(event.error().value_of());
             handler(error);
         }) as Box<dyn FnMut(_)>);
+        let listener: js_sys::Function = f.as_ref().unchecked_ref::<js_sys::Function>().clone();
+
+        // Not every browser implements the `onuncapturederror` attribute
+        // (Safari does not, see <https://bugs.webkit.org/show_bug.cgi?id=323544>),
+        // where assigning to it silently does nothing. The event is dispatched
+        // either way, so listen for it instead.
         self.inner
-            .set_onuncapturederror(Some(f.as_ref().unchecked_ref()));
+            .add_event_listener_with_callback("uncapturederror", &listener)
+            .expect("Adding an event listener should never fail");
+
+        // Setting a handler replaces the previous one, as on the other backends.
+        let previous = self
+            .uncaptured_error_listener
+            .borrow_mut()
+            .replace(listener);
+        if let Some(previous) = previous {
+            self.inner
+                .remove_event_listener_with_callback("uncapturederror", &previous)
+                .expect("Removing an event listener should never fail");
+        }
+
         // Release memory management of this closure from Rust to the JS GC.
         // TODO: This will leak if weak references is not supported.
         f.forget();
@@ -2558,9 +2919,14 @@ impl dispatch::DeviceInterface for WebDevice {
         // No capturing api in webgpu
     }
 
-    fn poll(&self, _poll_type: wgt::PollType<u64>) -> Result<crate::PollStatus, crate::PollError> {
-        // Device is polled automatically
-        Ok(crate::PollStatus::QueueEmpty)
+    fn poll(&self, poll_type: wgt::PollType<u64>) -> Result<crate::PollStatus, crate::PollError> {
+        match poll_type {
+            wgt::PollType::Wait { .. } => Err(crate::PollError::CantWait),
+            wgt::PollType::Poll => {
+                // Device is polled automatically
+                Ok(crate::PollStatus::Poll)
+            }
+        }
     }
 
     fn get_internal_counters(&self) -> crate::InternalCounters {
@@ -2622,7 +2988,10 @@ impl dispatch::QueueInterface for WebQueue {
     ) -> Option<()> {
         let buffer = buffer.as_webgpu();
 
-        let usage = wgt::BufferUsages::from_bits_truncate(buffer.inner.usage());
+        let usage = wgt::BufferUsages::from_internal_flags(
+            wgt::BufferUsagesWebGPU::from_bits_truncate(buffer.inner.usage()),
+            wgt::BufferUsagesWGPU::empty(),
+        );
         // TODO: actually send this down the error scope
         if !usage.contains(wgt::BufferUsages::COPY_DST) {
             log::error!("Destination buffer is missing the `COPY_DST` usage flag");
@@ -2650,7 +3019,7 @@ impl dispatch::QueueInterface for WebQueue {
         &self,
         buffer: &dispatch::DispatchBuffer,
         offset: crate::BufferAddress,
-        staging_buffer: &dispatch::DispatchQueueWriteBuffer,
+        staging_buffer: dispatch::DispatchQueueWriteBuffer,
     ) {
         let staging_buffer = staging_buffer.as_webgpu();
 
@@ -2671,7 +3040,7 @@ impl dispatch::QueueInterface for WebQueue {
         if let Some(rows_per_image) = data_layout.rows_per_image {
             mapped_data_layout.set_rows_per_image(rows_per_image);
         }
-        mapped_data_layout.set_offset(data_layout.offset as f64);
+        mapped_data_layout.set_offset_f64(data_layout.offset as f64);
 
         self.inner
             .write_texture_with_u8_slice_and_gpu_extent_3d_dict(
@@ -2701,17 +3070,17 @@ impl dispatch::QueueInterface for WebQueue {
     fn submit(
         &self,
         command_buffers: &mut dyn Iterator<Item = dispatch::DispatchCommandBuffer>,
-    ) -> u64 {
+    ) -> Option<u64> {
         let temp_command_buffers = command_buffers.collect::<Vec<_>>();
 
         let array = temp_command_buffers
             .iter()
-            .map(|buffer| &buffer.as_webgpu().inner)
-            .collect::<js_sys::Array>();
+            .map(|buffer| buffer.as_webgpu().inner.clone())
+            .collect::<Vec<webgpu_sys::GpuCommandBuffer>>();
 
         self.inner.submit(&array);
 
-        0
+        None
     }
 
     fn get_timestamp_period(&self) -> f32 {
@@ -2737,6 +3106,10 @@ impl dispatch::QueueInterface for WebQueue {
         _blas: &dispatch::DispatchBlas,
     ) -> (Option<u64>, dispatch::DispatchBlas) {
         unimplemented!("Raytracing not implemented for web")
+    }
+
+    fn present(&self, _detail: &dispatch::DispatchSurfaceOutputDetail) {
+        // Swapchain is presented automatically on the web.
     }
 }
 impl Drop for WebQueue {
@@ -2813,15 +3186,15 @@ impl dispatch::BufferInterface for WebBuffer {
     fn get_mapped_range(
         &self,
         sub_range: Range<crate::BufferAddress>,
-    ) -> dispatch::DispatchBufferMappedRange {
-        let actual_mapping = self.get_mapped_range(sub_range);
-        WebBufferMappedRange {
+    ) -> Result<dispatch::DispatchBufferMappedRange, crate::MapRangeError> {
+        let actual_mapping = self.get_mapped_range(sub_range)?;
+        Ok(WebBufferMappedRange {
             actual_mapping,
             temporary_mapping: OnceCell::new(),
             temporary_mapping_modified: false,
             ident: crate::cmp::Identifier::create(),
         }
-        .into()
+        .into())
     }
 
     fn unmap(&self) {
@@ -2831,6 +3204,14 @@ impl dispatch::BufferInterface for WebBuffer {
 
     fn destroy(&self) {
         self.inner.destroy();
+    }
+
+    fn size(&self) -> crate::BufferAddress {
+        self.size
+    }
+
+    fn usage(&self) -> crate::BufferUsages {
+        self.usage
     }
 }
 impl Drop for WebBuffer {
@@ -2864,6 +3245,7 @@ impl dispatch::TextureInterface for WebTexture {
             mapped.set_label(label);
         }
         mapped.set_usage(desc.usage.unwrap_or(wgt::TextureUsages::empty()).bits());
+        mapped.set_swizzle(&map_texture_component_swizzle(desc.swizzle));
 
         let view = self.inner.create_view_with_descriptor(&mapped).unwrap();
 
@@ -2875,23 +3257,54 @@ impl dispatch::TextureInterface for WebTexture {
     }
 
     fn destroy(&self) {
-        self.inner.destroy();
+        if self.drop_guard.is_none() {
+            self.inner.destroy();
+        }
+    }
+
+    fn size(&self) -> wgt::Extent3d {
+        self.desc.size
+    }
+
+    fn mip_level_count(&self) -> u32 {
+        self.desc.mip_level_count
+    }
+
+    fn sample_count(&self) -> u32 {
+        self.desc.sample_count
+    }
+
+    fn dimension(&self) -> wgt::TextureDimension {
+        self.desc.dimension
+    }
+
+    fn format(&self) -> wgt::TextureFormat {
+        self.desc.format
+    }
+
+    fn usage(&self) -> wgt::TextureUsages {
+        self.desc.usage
+    }
+
+    fn texture_binding_view_dimension(&self) -> Option<crate::TextureViewDimension> {
+        None
     }
 }
 impl Drop for WebTexture {
     fn drop(&mut self) {
-        // no-op
+        // The drop callback for external textures is fired by `DropGuard`'s
+        // own `Drop` impl when the last `Rc<DropGuard>` clone is released.
     }
 }
 
 impl dispatch::ExternalTextureInterface for WebExternalTexture {
     fn destroy(&self) {
-        unimplemented!("ExternalTexture not implemented for web");
+        // A `GPUExternalTexture` has no `destroy()`; it expires automatically.
     }
 }
 impl Drop for WebExternalTexture {
     fn drop(&mut self) {
-        unimplemented!("ExternalTexture not implemented for web");
+        // no-op
     }
 }
 
@@ -2916,7 +3329,20 @@ impl Drop for WebTlas {
     }
 }
 
-impl dispatch::QuerySetInterface for WebQuerySet {}
+impl dispatch::QuerySetInterface for WebQuerySet {
+    fn destroy(&self) {
+        self.inner.destroy();
+    }
+
+    fn ty(&self) -> crate::QueryType {
+        self.ty
+    }
+
+    fn count(&self) -> u32 {
+        self.count
+    }
+}
+
 impl Drop for WebQuerySet {
     fn drop(&mut self) {
         // no-op
@@ -2957,8 +3383,22 @@ impl dispatch::ComputePipelineInterface for WebComputePipeline {
         }
         .into()
     }
+    fn get_subgroup_size(&self) -> Option<u32> {
+        None
+    }
 }
 impl Drop for WebComputePipeline {
+    fn drop(&mut self) {
+        // no-op
+    }
+}
+
+impl dispatch::RayTracingPipelineInterface for WebRayTracingPipeline {
+    fn get_bind_group_layout(&self, _index: u32) -> dispatch::DispatchBindGroupLayout {
+        unimplemented!("ray tracing is not on the web.")
+    }
+}
+impl Drop for WebRayTracingPipeline {
     fn drop(&mut self) {
         // no-op
     }
@@ -3082,43 +3522,47 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
             .iter()
             .map(|attachment| match attachment {
                 Some(ca) => {
-                    let mut clear_value: Option<wasm_bindgen::JsValue> = None;
-                    let load_value = match ca.ops.load {
+                    let (load_op, clear_value) = match ca.ops.load {
                         crate::LoadOp::Clear(color) => {
-                            clear_value = Some(wasm_bindgen::JsValue::from(map_color(color)));
-                            webgpu_sys::GpuLoadOp::Clear
+                            (webgpu_sys::GpuLoadOp::Clear, Some(map_color(color)))
                         }
                         crate::LoadOp::DontCare(_token) => {
                             // WebGPU can't safely have a ClearOp::DontCare, so we clear to black
                             // which is ideal for most GPUs.
-                            clear_value =
-                                Some(wasm_bindgen::JsValue::from(map_color(crate::Color::BLACK)));
-                            webgpu_sys::GpuLoadOp::Clear
+                            (
+                                webgpu_sys::GpuLoadOp::Clear,
+                                Some(map_color(crate::Color::BLACK)),
+                            )
                         }
-                        crate::LoadOp::Load => webgpu_sys::GpuLoadOp::Load,
+                        crate::LoadOp::Load => (webgpu_sys::GpuLoadOp::Load, None),
                     };
 
                     let view = &ca.view.inner.as_webgpu().inner;
 
-                    let mapped_color_attachment = webgpu_sys::GpuRenderPassColorAttachment::new(
-                        load_value,
-                        map_store_op(ca.ops.store),
-                        view,
-                    );
+                    let mapped_color_attachment =
+                        webgpu_sys::GpuRenderPassColorAttachment::new_with_gpu_texture_view(
+                            load_op,
+                            map_store_op(ca.ops.store),
+                            view,
+                        );
                     if let Some(cv) = clear_value {
-                        mapped_color_attachment.set_clear_value(&cv);
+                        mapped_color_attachment.set_clear_value_gpu_color_dict(&cv);
+                    }
+                    if let Some(slice) = ca.depth_slice {
+                        mapped_color_attachment.set_depth_slice(slice);
                     }
                     if let Some(rt) = ca.resolve_target {
                         let resolve_target_view = &rt.inner.as_webgpu().inner;
-                        mapped_color_attachment.set_resolve_target(resolve_target_view);
+                        mapped_color_attachment
+                            .set_resolve_target_gpu_texture_view(resolve_target_view);
                     }
                     mapped_color_attachment.set_store_op(map_store_op(ca.ops.store));
 
-                    wasm_bindgen::JsValue::from(mapped_color_attachment)
+                    js_sys::JsNullable::wrap(mapped_color_attachment)
                 }
-                None => wasm_bindgen::JsValue::null(),
+                None => js_sys::JsNullable::new(),
             })
-            .collect::<js_sys::Array>();
+            .collect::<Vec<js_sys::JsNullable<webgpu_sys::GpuRenderPassColorAttachment>>>();
 
         let mapped_desc = webgpu_sys::GpuRenderPassDescriptor::new(&mapped_color_attachments);
 
@@ -3129,7 +3573,9 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
         if let Some(dsa) = &desc.depth_stencil_attachment {
             let depth_stencil_attachment = &dsa.view.inner.as_webgpu().inner;
             let mapped_depth_stencil_attachment =
-                webgpu_sys::GpuRenderPassDepthStencilAttachment::new(depth_stencil_attachment);
+                webgpu_sys::GpuRenderPassDepthStencilAttachment::new_with_gpu_texture_view(
+                    depth_stencil_attachment,
+                );
             if let Some(ref ops) = dsa.depth_ops {
                 let load_op = match ops.load {
                     crate::LoadOp::Clear(v) => {
@@ -3186,6 +3632,13 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
             ident: crate::cmp::Identifier::create(),
         }
         .into()
+    }
+
+    fn begin_ray_tracing_pass(
+        &self,
+        _desc: &crate::RayTracingPassDescriptor<'_>,
+    ) -> dispatch::DispatchRayTracingPass {
+        unimplemented!("ray tracing is not on the web.")
     }
 
     fn finish(&mut self) -> dispatch::DispatchCommandBuffer {
@@ -3392,6 +3845,18 @@ impl dispatch::ComputePassInterface for WebComputePassEncoder {
         self.inner
             .dispatch_workgroups_indirect_with_f64(&indirect_buffer.inner, indirect_offset as f64);
     }
+
+    fn transition_resources<'a>(
+        &mut self,
+        _buffer_transitions: &mut dyn Iterator<
+            Item = wgt::BufferTransition<&'a dispatch::DispatchBuffer>,
+        >,
+        _texture_transitions: &mut dyn Iterator<
+            Item = wgt::TextureTransition<&'a dispatch::DispatchTextureView>,
+        >,
+    ) {
+        // noop
+    }
 }
 impl Drop for WebComputePassEncoder {
     fn drop(&mut self) {
@@ -3434,7 +3899,7 @@ impl dispatch::RenderPassInterface for WebRenderPassEncoder {
         buffer: &dispatch::DispatchBuffer,
         index_format: crate::IndexFormat,
         offset: crate::BufferAddress,
-        size: Option<crate::BufferSize>,
+        size: Option<crate::BufferAddress>,
     ) {
         let buffer = buffer.as_webgpu();
         let index_format = map_index_format(index_format);
@@ -3444,7 +3909,7 @@ impl dispatch::RenderPassInterface for WebRenderPassEncoder {
                 &buffer.inner,
                 index_format,
                 offset as f64,
-                size.get() as f64,
+                size as f64,
             );
         } else {
             self.inner
@@ -3455,22 +3920,18 @@ impl dispatch::RenderPassInterface for WebRenderPassEncoder {
     fn set_vertex_buffer(
         &mut self,
         slot: u32,
-        buffer: &dispatch::DispatchBuffer,
+        buffer: Option<&dispatch::DispatchBuffer>,
         offset: crate::BufferAddress,
-        size: Option<crate::BufferSize>,
+        size: Option<crate::BufferAddress>,
     ) {
-        let buffer = buffer.as_webgpu();
+        let buffer = buffer.map(|buffer| &buffer.as_webgpu().inner);
 
         if let Some(size) = size {
-            self.inner.set_vertex_buffer_with_f64_and_f64(
-                slot,
-                Some(&buffer.inner),
-                offset as f64,
-                size.get() as f64,
-            );
+            self.inner
+                .set_vertex_buffer_with_f64_and_f64(slot, buffer, offset as f64, size as f64);
         } else {
             self.inner
-                .set_vertex_buffer_with_f64(slot, Some(&buffer.inner), offset as f64);
+                .set_vertex_buffer_with_f64(slot, buffer, offset as f64);
         }
     }
 
@@ -3673,14 +4134,59 @@ impl dispatch::RenderPassInterface for WebRenderPassEncoder {
         render_bundles: &mut dyn Iterator<Item = &dispatch::DispatchRenderBundle>,
     ) {
         let mapped = render_bundles
-            .map(|bundle| &bundle.as_webgpu().inner)
-            .collect::<js_sys::Array>();
+            .map(|bundle| bundle.as_webgpu().inner.clone())
+            .collect::<Vec<webgpu_sys::GpuRenderBundle>>();
         self.inner.execute_bundles(&mapped);
     }
 }
 impl Drop for WebRenderPassEncoder {
     fn drop(&mut self) {
         self.inner.end();
+    }
+}
+
+impl dispatch::RayTracingPassInterface for WebRayTracingPassEncoder {
+    fn set_pipeline(&mut self, _pipeline: &dispatch::DispatchRayTracingPipeline) {
+        unreachable!("Ray tracing pipelines are unavailable on the web.")
+    }
+    fn set_bind_group(
+        &mut self,
+        _index: u32,
+        _bind_group: Option<&dispatch::DispatchBindGroup>,
+        _offsets: &[crate::DynamicOffset],
+    ) {
+        unreachable!("Ray tracing pipelines are unavailable on the web.")
+    }
+    fn set_immediates(&mut self, _offset: u32, _data: &[u8]) {
+        unreachable!("Ray tracing pipelines are unavailable on the web.")
+    }
+
+    fn insert_debug_marker(&mut self, _label: &str) {
+        unreachable!("Ray tracing pipelines are unavailable on the web.")
+    }
+    fn push_debug_group(&mut self, _group_label: &str) {
+        unreachable!("Ray tracing pipelines are unavailable on the web.")
+    }
+    fn pop_debug_group(&mut self) {
+        unreachable!("Ray tracing pipelines are unavailable on the web.")
+    }
+
+    fn trace_rays(&mut self, _x: u32, _y: u32, _z: u32) {
+        unreachable!("Ray tracing pipelines are unavailable on the web.")
+    }
+
+    fn trace_rays_indirect(
+        &mut self,
+        _indirect_buffer: &dispatch::DispatchBuffer,
+        _indirect_offset: crate::BufferAddress,
+    ) {
+        unreachable!("Ray tracing pipelines are unavailable on the web.")
+    }
+}
+
+impl Drop for WebRayTracingPassEncoder {
+    fn drop(&mut self) {
+        // no-op
     }
 }
 
@@ -3725,7 +4231,7 @@ impl dispatch::RenderBundleEncoderInterface for WebRenderBundleEncoder {
         buffer: &dispatch::DispatchBuffer,
         index_format: crate::IndexFormat,
         offset: crate::BufferAddress,
-        size: Option<crate::BufferSize>,
+        size: Option<crate::BufferAddress>,
     ) {
         let buffer = buffer.as_webgpu();
         let index_format = map_index_format(index_format);
@@ -3735,7 +4241,7 @@ impl dispatch::RenderBundleEncoderInterface for WebRenderBundleEncoder {
                 &buffer.inner,
                 index_format,
                 offset as f64,
-                size.get() as f64,
+                size as f64,
             );
         } else {
             self.inner
@@ -3746,27 +4252,35 @@ impl dispatch::RenderBundleEncoderInterface for WebRenderBundleEncoder {
     fn set_vertex_buffer(
         &mut self,
         slot: u32,
-        buffer: &dispatch::DispatchBuffer,
+        buffer: Option<&dispatch::DispatchBuffer>,
         offset: crate::BufferAddress,
-        size: Option<crate::BufferSize>,
+        size: Option<crate::BufferAddress>,
     ) {
-        let buffer = buffer.as_webgpu();
+        let buffer = buffer.map(|buffer| &buffer.as_webgpu().inner);
 
         if let Some(size) = size {
-            self.inner.set_vertex_buffer_with_f64_and_f64(
-                slot,
-                Some(&buffer.inner),
-                offset as f64,
-                size.get() as f64,
-            );
+            self.inner
+                .set_vertex_buffer_with_f64_and_f64(slot, buffer, offset as f64, size as f64);
         } else {
             self.inner
-                .set_vertex_buffer_with_f64(slot, Some(&buffer.inner), offset as f64);
+                .set_vertex_buffer_with_f64(slot, buffer, offset as f64);
         }
     }
 
     fn set_immediates(&mut self, _offset: u32, _data: &[u8]) {
         panic!("IMMEDIATES feature must be enabled to call set_immediates")
+    }
+
+    fn insert_debug_marker(&mut self, label: &str) {
+        self.inner.insert_debug_marker(label);
+    }
+
+    fn push_debug_group(&mut self, group_label: &str) {
+        self.inner.push_debug_group(group_label);
+    }
+
+    fn pop_debug_group(&mut self) {
+        self.inner.pop_debug_group();
     }
 
     fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
@@ -3829,6 +4343,14 @@ impl dispatch::RenderBundleEncoderInterface for WebRenderBundleEncoder {
         }
         .into()
     }
+
+    #[cfg(custom)]
+    fn finish_boxed(
+        self: Box<Self>,
+        desc: &crate::RenderBundleDescriptor<'_>,
+    ) -> dispatch::DispatchRenderBundle {
+        (*self).finish(desc)
+    }
 }
 impl Drop for WebRenderBundleEncoder {
     fn drop(&mut self) {
@@ -3843,13 +4365,114 @@ impl Drop for WebRenderBundle {
     }
 }
 
+/// Evaluates a CSS media query, or `None` if there is no [`web_sys::Window`]
+/// (Worker / `OffscreenCanvas` contexts, where `matchMedia` is absent).
+fn match_media_query(query: &str) -> Option<bool> {
+    let list = web_sys::window()?.match_media(query).ok().flatten()?;
+    Some(list.matches())
+}
+
+/// Classifies the display's gamut from CSS `color-gamut`, widest bucket first.
+/// `None` if there is no `Window` or the browser reports nothing.
+fn environment_color_gamut() -> Option<wgt::DisplayGamut> {
+    if match_media_query("(color-gamut: rec2020)") == Some(true) {
+        Some(wgt::DisplayGamut::Rec2020)
+    } else if match_media_query("(color-gamut: p3)") == Some(true) {
+        Some(wgt::DisplayGamut::DisplayP3)
+    } else if match_media_query("(color-gamut: srgb)") == Some(true) {
+        Some(wgt::DisplayGamut::Srgb)
+    } else {
+        None
+    }
+}
+
+/// Probing and caching of whether this browser can configure an `rgba16float`
+/// WebGPU canvas. Only the reader functions are visible outside this module; the
+/// cached state and the probe machinery are private to it.
+mod rgba16float_probe {
+    use super::*;
+
+    /// Cached result of probing whether this browser can configure a WebGPU canvas
+    /// with the `rgba16float` format: [`PROBE_UNKNOWN`] until first probed,
+    /// otherwise [`PROBE_SUPPORTED`]/[`PROBE_UNSUPPORTED`].
+    ///
+    /// Canvas-format support is process-wide and immutable at runtime, so a single
+    /// probe suffices. The probe (see [`probe_rgba16float_canvas_support`]) is
+    /// empirical (it actually calls `configure()` rather than checking a
+    /// browser/version), so it starts reporting supported automatically once a
+    /// browser (e.g. Firefox, <https://bugzilla.mozilla.org/show_bug.cgi?id=1834395>)
+    /// adds support, with no wgpu change required.
+    static RGBA16FLOAT_CANVAS_SUPPORT: AtomicU8 = AtomicU8::new(PROBE_UNKNOWN);
+    const PROBE_UNKNOWN: u8 = 0;
+    const PROBE_UNSUPPORTED: u8 = 1;
+    const PROBE_SUPPORTED: u8 = 2;
+
+    /// Whether `Surface::get_capabilities` should advertise `Rgba16Float`.
+    ///
+    /// Optimistic (advertised) until the probe has determined it is unsupported:
+    /// the no-panic handling in [`WebSurface::configure`]/
+    /// [`WebSurface::get_current_texture`] recovers if an app selects it before a
+    /// device exists on a browser that rejects it.
+    pub(super) fn rgba16float_canvas_supported() -> bool {
+        RGBA16FLOAT_CANVAS_SUPPORT.load(Ordering::Relaxed) != PROBE_UNSUPPORTED
+    }
+
+    /// Probe (once, then cache) whether this browser can configure a `rgba16float`
+    /// WebGPU canvas, by actually configuring a throwaway 1x1 `OffscreenCanvas`.
+    ///
+    /// Some browsers list `rgba16float` as a context format but throw from
+    /// `configure` (current Firefox), which on wasm would otherwise be an
+    /// uncatchable panic. Detecting it empirically (instead of sniffing the user
+    /// agent) means the result self-corrects when the browser ships support.
+    pub(super) fn probe_rgba16float_canvas_support(device: &webgpu_sys::GpuDevice) {
+        if RGBA16FLOAT_CANVAS_SUPPORT.load(Ordering::Relaxed) != PROBE_UNKNOWN {
+            return;
+        }
+        // If the probe can't run (e.g. no `OffscreenCanvas`), leave the support
+        // state unknown so we keep advertising the format optimistically.
+        let Some(supported) = try_configure_rgba16float_canvas(device) else {
+            return;
+        };
+        RGBA16FLOAT_CANVAS_SUPPORT.store(
+            if supported {
+                PROBE_SUPPORTED
+            } else {
+                PROBE_UNSUPPORTED
+            },
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Returns `Some(true)`/`Some(false)` if a `rgba16float` canvas could/couldn't
+    /// be configured, or `None` if the probe itself couldn't be set up.
+    fn try_configure_rgba16float_canvas(device: &webgpu_sys::GpuDevice) -> Option<bool> {
+        let canvas = web_sys::OffscreenCanvas::new(1, 1).ok()?;
+        let context = canvas.get_context("webgpu").ok()??;
+        let context: webgpu_sys::GpuCanvasContext = context.unchecked_into();
+        let config = webgpu_sys::GpuCanvasConfiguration::new(
+            device,
+            map_texture_format(wgt::TextureFormat::Rgba16Float),
+        );
+        let supported = context.configure(&config).is_ok();
+        if supported {
+            // Leave the throwaway context unconfigured before it's dropped.
+            context.unconfigure();
+        }
+        Some(supported)
+    }
+}
+
 impl dispatch::SurfaceInterface for WebSurface {
     fn get_capabilities(&self, _adapter: &dispatch::DispatchAdapter) -> wgt::SurfaceCapabilities {
         let mut formats = vec![
             wgt::TextureFormat::Rgba8Unorm,
             wgt::TextureFormat::Bgra8Unorm,
-            wgt::TextureFormat::Rgba16Float,
         ];
+        // Only advertise `Rgba16Float` where the browser can actually configure
+        // it as a canvas (some, e.g. current Firefox, throw from `configure`).
+        if rgba16float_probe::rgba16float_canvas_supported() {
+            formats.push(wgt::TextureFormat::Rgba16Float);
+        }
         let mut mapped_formats = formats.iter().map(|format| map_texture_format(*format));
         // Preferred canvas format will only be either "rgba8unorm" or "bgra8unorm".
         // https://www.w3.org/TR/webgpu/#dom-gpu-getpreferredcanvasformat
@@ -3863,13 +4486,76 @@ impl dispatch::SurfaceInterface for WebSurface {
         }
 
         wgt::SurfaceCapabilities {
+            format_capabilities: formats
+                .iter()
+                .map(|&format| {
+                    // Every WebGPU implementation supports the "srgb" and
+                    // "display-p3" canvas color spaces.
+                    // https://gpuweb.github.io/gpuweb/#canvas-configuration
+                    let mut color_spaces =
+                        wgt::SurfaceColorSpaces::SRGB | wgt::SurfaceColorSpaces::DISPLAY_P3;
+                    // An fp16 canvas with "extended" tone mapping holds
+                    // encoded extended-range values (the nonlinear sRGB OETF,
+                    // continued beyond [0, 1]). "extended" tone mapping is a
+                    // configuration the canvas always accepts on an fp16 surface,
+                    // independent of the display: an SDR display clamps the
+                    // out-of-range values rather than rejecting the config (and
+                    // `configure` here never gates on display HDR state either).
+                    // So these spaces are gated on fp16-canvas support alone —
+                    // the same condition that puts `Rgba16Float` in `formats` —
+                    // not on whether the display is currently HDR, which is what
+                    // `display_hdr_info` reports. WebGPU has no linear canvas
+                    // color space, so the web backend advertises the encoded
+                    // `ExtendedSrgb` and, for the "display-p3" canvas, the
+                    // wide-gamut `ExtendedDisplayP3` — not the linear
+                    // `ExtendedSrgbLinear`.
+                    if format == wgt::TextureFormat::Rgba16Float {
+                        color_spaces |= wgt::SurfaceColorSpaces::EXTENDED_SRGB
+                            | wgt::SurfaceColorSpaces::EXTENDED_DISPLAY_P3;
+                    }
+                    wgt::SurfaceFormatCapabilities {
+                        format,
+                        color_spaces,
+                    }
+                })
+                .collect(),
             // https://gpuweb.github.io/gpuweb/#supported-context-formats
             formats,
             // Doesn't really have meaning on the web.
             present_modes: vec![wgt::PresentMode::Fifo],
-            alpha_modes: vec![wgt::CompositeAlphaMode::Opaque],
+            // https://gpuweb.github.io/gpuweb/#gpucanvasalphamode
+            alpha_modes: vec![
+                wgt::CompositeAlphaMode::Opaque,
+                wgt::CompositeAlphaMode::PreMultiplied,
+            ],
             // Statically set to RENDER_ATTACHMENT for now. See https://gpuweb.github.io/gpuweb/#dom-gpucanvasconfiguration-usage
             usages: wgt::TextureUsages::RENDER_ATTACHMENT,
+        }
+    }
+
+    fn display_hdr_info(&self, _adapter: &dispatch::DispatchAdapter) -> wgt::DisplayHdrInfo {
+        // The web exposes only coarse boolean dynamic-range + gamut buckets (CSS
+        // media queries), no numeric luminance, so every numeric field stays
+        // `None`. `(dynamic-range: high)` reports capability, not whether HDR is
+        // active. Worker / `OffscreenCanvas` contexts have no `Window` (no
+        // `matchMedia`), so this falls back to `default()`.
+        let high_dynamic_range = match_media_query("(dynamic-range: high)");
+        let gamut = environment_color_gamut();
+
+        let coarse = if high_dynamic_range.is_some() || gamut.is_some() {
+            Some(wgt::DisplayCoarseRange {
+                high_dynamic_range,
+                gamut,
+            })
+        } else {
+            None
+        };
+        wgt::DisplayHdrInfo {
+            luminance: None,
+            headroom: None,
+            chromaticity: None,
+            coarse,
+            bits_per_color: None,
         }
     }
 
@@ -3905,36 +4591,140 @@ impl dispatch::SurfaceInterface for WebSurface {
         );
         mapped.set_usage(config.usage.bits());
         mapped.set_alpha_mode(alpha_mode);
+        match config.color_space {
+            // `Auto` intentionally keeps the browser defaults (colorSpace
+            // "srgb", standard tone mapping) even for fp16 formats, matching
+            // wgpu's historical behavior on the web.
+            wgt::SurfaceColorSpace::Auto | wgt::SurfaceColorSpace::Srgb => {}
+            wgt::SurfaceColorSpace::DisplayP3 => {
+                // The vendored bindings have no `colorSpace` setter, so set
+                // the dictionary member by reflection.
+                js_sys::Reflect::set(
+                    &mapped,
+                    &JsValue::from_str("colorSpace"),
+                    &JsValue::from_str("display-p3"),
+                )
+                .expect("Setting the canvas configuration color space should never fail");
+            }
+            wgt::SurfaceColorSpace::ExtendedSrgb => {
+                // The canvas keeps the default "srgb" color space; "extended"
+                // tone mapping disables clamping to [0, 1], so an fp16 canvas
+                // holds sRGB-encoded extended-range values (the nonlinear sRGB
+                // OETF, continued beyond [0, 1]). This is the W3C HDR-canvas
+                // mechanism shipped in Chrome 129+.
+                let tone_mapping = webgpu_sys::GpuCanvasToneMapping::new();
+                tone_mapping.set_mode(webgpu_sys::GpuCanvasToneMappingMode::Extended);
+                mapped.set_tone_mapping(&tone_mapping);
+            }
+            wgt::SurfaceColorSpace::ExtendedDisplayP3 => {
+                // Wide-gamut HDR: the "display-p3" canvas color space combined
+                // with "extended" tone mapping holds Display-P3-encoded
+                // extended-range values. Set both dictionary members (colorSpace
+                // by reflection, as for `DisplayP3`).
+                js_sys::Reflect::set(
+                    &mapped,
+                    &JsValue::from_str("colorSpace"),
+                    &JsValue::from_str("display-p3"),
+                )
+                .expect("Setting the canvas configuration color space should never fail");
+                let tone_mapping = webgpu_sys::GpuCanvasToneMapping::new();
+                tone_mapping.set_mode(webgpu_sys::GpuCanvasToneMappingMode::Extended);
+                mapped.set_tone_mapping(&tone_mapping);
+            }
+            cs @ (wgt::SurfaceColorSpace::ExtendedSrgbLinear
+            | wgt::SurfaceColorSpace::Bt2100Pq
+            | wgt::SurfaceColorSpace::Bt2100Hlg
+            | wgt::SurfaceColorSpace::PassThrough) => {
+                // Not representable on a WebGPU canvas: `ExtendedSrgbLinear`
+                // needs a linear-transfer canvas (WebGPU has none), and
+                // `Bt2100Pq`/`Bt2100Hlg` need PQ/HLG canvas signaling (browsers expose
+                // none). `PassThrough` requires control over canvas color interpretation,
+                // which WebGPU does not expose.
+                // `get_capabilities` never advertises these, but an app
+                // may still request one without checking; record the failure and
+                // report the surface as lost (as for a rejected `configure`)
+                // rather than panicking, since there is no `catch_unwind` on
+                // wasm to recover an abort.
+                self.configure_failed.set(true);
+                log::error!(
+                    "Surface color space {cs:?} is not supported on the WebGPU backend; \
+                     the surface will report as lost. Check `get_capabilities` before \
+                     configuring."
+                );
+                return;
+            }
+        }
         let mapped_view_formats = config
             .view_formats
             .iter()
-            .map(|format| JsValue::from(map_texture_format(*format)))
-            .collect::<js_sys::Array>();
+            .map(|format| {
+                wasm_bindgen::JsValue::from(map_texture_format(*format))
+                    .dyn_into::<js_sys::JsString>()
+                    .unwrap()
+            })
+            .collect::<Vec<js_sys::JsString>>();
         mapped.set_view_formats(&mapped_view_formats);
-        self.context.configure(&mapped).unwrap();
+        // `configure` can throw (e.g. the browser doesn't support the requested
+        // canvas format). There is no `catch_unwind` on wasm, so unwrapping here
+        // would be an uncatchable abort. Instead, record the failure and report
+        // the surface as lost from `get_current_texture`, which the application
+        // can already handle and recover from (e.g. by selecting a different
+        // format reported by `get_capabilities`).
+        //
+        // This isn't WebGPU behavior we have to support forever: some browsers
+        // (current Firefox) list a context format and then reject it from
+        // `configure`. Once they stop doing that, this handling can go away.
+        match self.context.configure(&mapped) {
+            Ok(()) => self.configure_failed.set(false),
+            Err(err) => {
+                self.configure_failed.set(true);
+                log::error!(
+                    "Surface configuration failed: {err:?}. The browser may not support \
+                     this canvas format (for example, Firefox does not yet support \
+                     `rgba16float` canvases). The surface will report as lost until it \
+                     is successfully reconfigured."
+                );
+            }
+        }
     }
 
     fn get_current_texture(
         &self,
+        desc: Option<crate::TextureDescriptor<'static>>,
     ) -> (
         Option<dispatch::DispatchTexture>,
         crate::SurfaceStatus,
         dispatch::DispatchSurfaceOutputDetail,
     ) {
-        let surface_texture = self.context.get_current_texture().unwrap();
+        let detail = WebSurfaceOutputDetail {
+            ident: crate::cmp::Identifier::create(),
+        };
+
+        // If the last `configure` failed, the context is not usable; report the
+        // surface as lost rather than panicking (see `configure`).
+        if self.configure_failed.get() {
+            return (None, crate::SurfaceStatus::Lost, detail.into());
+        }
+
+        let surface_texture = match self.context.get_current_texture() {
+            Ok(surface_texture) => surface_texture,
+            Err(err) => {
+                log::error!("`getCurrentTexture` failed: {err:?}");
+                return (None, crate::SurfaceStatus::Lost, detail.into());
+            }
+        };
 
         let web_surface_texture = WebTexture {
+            desc: desc.unwrap(),
             inner: surface_texture,
+            drop_guard: None,
             ident: crate::cmp::Identifier::create(),
         };
 
         (
             Some(web_surface_texture.into()),
             crate::SurfaceStatus::Good,
-            WebSurfaceOutputDetail {
-                ident: crate::cmp::Identifier::create(),
-            }
-            .into(),
+            detail.into(),
         )
     }
 }
@@ -3945,12 +4735,12 @@ impl Drop for WebSurface {
 }
 
 impl dispatch::SurfaceOutputDetailInterface for WebSurfaceOutputDetail {
-    fn present(&self) {
-        // Swapchain is presented automatically on the web.
-    }
-
     fn texture_discard(&self) {
         // Can't really discard the texture on the web.
+    }
+
+    fn texture_release(&self) {
+        // Can't really discard the texture on the web, so there's no point of releasing too
     }
 }
 impl Drop for WebSurfaceOutputDetail {
@@ -3966,10 +4756,6 @@ impl WebBufferMappedRange {
     }
 }
 impl dispatch::BufferMappedRangeInterface for WebBufferMappedRange {
-    fn len(&self) -> usize {
-        self.get_temporary_mapping().len()
-    }
-
     #[inline]
     unsafe fn read_slice(&self) -> &[u8] {
         self.get_temporary_mapping()

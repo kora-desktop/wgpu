@@ -1,6 +1,8 @@
 //! Types for dealing with Instances.
 
-use crate::{link_to_wgpu_docs, Backends};
+use macro_rules_attribute::derive;
+
+use crate::{link_to_wgpu_docs, Backends, ConstDefault};
 
 #[cfg(doc)]
 use crate::{Backend, DownlevelFlags};
@@ -45,7 +47,7 @@ pub struct InstanceDescriptor {
     pub flags: InstanceFlags,
     /// Memory budget thresholds used by some backends.
     pub memory_budget_thresholds: MemoryBudgetThresholds,
-    /// Options the control the behavior of specific backends.
+    /// Options for configuring the behavior of specific backends.
     pub backend_options: crate::BackendOptions,
     /// System platform or compositor connection to connect this `Instance` to.
     ///
@@ -177,6 +179,11 @@ bitflags::bitflags! {
         /// This mainly applies to a Vulkan driver's compliance version. If the major compliance version
         /// is `0`, then the driver is ignored. This flag allows that driver to be enabled for testing.
         ///
+        /// This flag controls whether adapters that don't meet the *native*
+        /// API's own compliance requirements are returned, while
+        /// [`Self::STRICT_WEBGPU_COMPLIANCE`] controls whether adapters that
+        /// can't fully satisfy the *WebGPU v1* spec are excluded.
+        ///
         /// When `Self::from_env()` is used takes value from `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER` environment variable.
         const ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER = 1 << 3;
         /// Enable GPU-based validation. Implies [`Self::VALIDATION`]. Currently, this only changes
@@ -198,6 +205,8 @@ bitflags::bitflags! {
         ///
         /// - When calling `dispatch_workgroups_indirect`, all 3 indirect arguments encoded in the buffer
         /// must be less than the `max_compute_workgroups_per_dimension` device limit.
+        /// - When calling `trace_rays_indirect`, the 3 indirect arguments encoded in the buffer must be
+        /// within the same per-dimension and `max_ray_dispatch_count` limits that `trace_rays` checks.
         /// - When calling `draw_indirect`/`draw_indexed_indirect`/`multi_draw_indirect`/`multi_draw_indexed_indirect`:
         ///   - If `Features::INDIRECT_FIRST_INSTANCE` is not enabled on the device, the `first_instance` indirect argument must be 0.
         ///   - The `first_instance` & `instance_count` indirect arguments must form a range that fits within all bound vertex buffers with `step_mode` set to `Instance`.
@@ -228,6 +237,22 @@ bitflags::bitflags! {
         ///
         #[doc = link_to_wgpu_docs!(["rqs"]: "struct.CommandEncoder.html#method.resolve_query_set")]
         const AUTOMATIC_TIMESTAMP_NORMALIZATION = 1 << 6;
+
+        /// Restrict the available feature set to the one defined by the WebGPU specification.
+        ///
+        /// When `Self::from_env()` is used takes value from `WGPU_STRICT_WEBGPU_COMPLIANCE` environment variable.
+        const STRICT_WEBGPU_COMPLIANCE = 1 << 7;
+
+        /// Enable capturing the output of shader `debugPrintf`.
+        ///
+        /// This flag is supported on all platforms. It is required on:
+        /// - Vulkan, via the `VK_LAYER_KHRONOS_validation` layer's
+        ///   ["debug printf"](https://github.com/KhronosGroup/Vulkan-ValidationLayers/blob/main/docs/debug_printf.md)
+        ///
+        /// Other backends, such as Metal, capture the output without needing this flag.
+        ///
+        /// When `Self::from_env()` is used takes value from `WGPU_DEBUG_PRINTF` environment variable.
+        const DEBUG_PRINTF = 1 << 8;
     }
 }
 
@@ -285,6 +310,8 @@ impl InstanceFlags {
     /// - `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER`
     /// - `WGPU_GPU_BASED_VALIDATION`
     /// - `WGPU_VALIDATION_INDIRECT_CALL`
+    /// - `WGPU_STRICT_WEBGPU_COMPLIANCE`
+    /// - `WGPU_DEBUG_PRINTF`
     #[must_use]
     pub fn with_env(mut self) -> Self {
         fn env(key: &str) -> Option<bool> {
@@ -313,6 +340,12 @@ impl InstanceFlags {
         if let Some(bit) = env("WGPU_VALIDATION_INDIRECT_CALL") {
             self.set(Self::VALIDATION_INDIRECT_CALL, bit);
         }
+        if let Some(bit) = env("WGPU_STRICT_WEBGPU_COMPLIANCE") {
+            self.set(Self::STRICT_WEBGPU_COMPLIANCE, bit);
+        }
+        if let Some(bit) = env("WGPU_DEBUG_PRINTF") {
+            self.set(Self::DEBUG_PRINTF, bit);
+        }
 
         self
     }
@@ -321,7 +354,7 @@ impl InstanceFlags {
 /// Memory budget thresholds used by backends to try to avoid high memory pressure situations.
 ///
 /// Currently only the D3D12 and (optionally) Vulkan backends support these options.
-#[derive(Default, Clone, Debug, Copy)]
+#[derive(ConstDefault!, Clone, Debug, Copy, Eq, PartialEq)]
 pub struct MemoryBudgetThresholds {
     /// Threshold at which texture, buffer, query set and acceleration structure creation will start to return OOM errors.
     /// This is a percent of the memory budget reported by native APIs.

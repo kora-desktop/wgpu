@@ -1,6 +1,7 @@
 use objc2::{
     rc::{autoreleasepool, Retained},
     runtime::ProtocolObject,
+    Message as _,
 };
 use objc2_foundation::{NSRange, NSString, NSUInteger};
 use objc2_metal::{
@@ -14,17 +15,16 @@ use objc2_metal::{
 };
 
 use super::{
-    adapter::{self, VERTEX_BUFFER_SLOT_START},
-    conv, TimestampQuerySupport,
+    adapter::{self, MAX_BUFFERS},
+    conv,
+    icb::IcbDrawKind,
+    TimestampQuerySupport,
 };
 use crate::CommandEncoder as _;
-use alloc::{
-    borrow::{Cow, ToOwned as _},
-    sync::Arc,
-    vec::Vec,
-};
-use core::{ops::Range, ptr::NonNull, sync::atomic};
+use alloc::{borrow::ToOwned as _, sync::Arc, vec::Vec};
+use core::{ops::Range, ptr::NonNull};
 use smallvec::SmallVec;
+use wgpu_sync::atomic;
 
 // has to match `Temp::binding_sizes`
 const WORD_SIZE: usize = 4;
@@ -36,6 +36,8 @@ impl Default for super::CommandState {
             acceleration_structure_builder: None,
             render: None,
             compute: None,
+            render_pipeline: None,
+            render_pipeline_icb: None,
             raw_primitive_type: MTLPrimitiveType::Point,
             index: None,
             stage_infos: Default::default(),
@@ -157,12 +159,15 @@ impl super::CommandEncoder {
         self.raw_cmd_buf.as_deref()
     }
 
-    fn enter_blit(&mut self) -> Retained<ProtocolObject<dyn MTLBlitCommandEncoder>> {
+    pub(super) fn enter_blit(&mut self) -> Retained<ProtocolObject<dyn MTLBlitCommandEncoder>> {
         if self.state.blit.is_none() {
             self.leave_acceleration_structure_builder();
             debug_assert!(self.state.render.is_none() && self.state.compute.is_none());
             let cmd_buf = self.raw_cmd_buf.as_ref().unwrap();
 
+            // This code path is currently unused since the written timestamp is always 0.
+            // We should see if we can get it working again, if not remove the code.
+            //
             // Take care of pending timer queries.
             // If we can't use `sample_counters_in_buffer` we have to create a dummy blit encoder!
             //
@@ -347,12 +352,31 @@ impl super::CommandEncoder {
                     }
                     let index = (resource_indices.buffers + index) as usize;
                     encoder.set_buffer(buffer, offset as usize, index);
+                    let br = naga::ResourceBinding {
+                        group: group_index,
+                        binding: *binding_location,
+                    };
                     if let Some(size) = binding_size {
-                        let br = naga::ResourceBinding {
-                            group: group_index,
-                            binding: *binding_location,
-                        };
-                        self.state.storage_buffer_length_map.insert(br, *size);
+                        self.state.storage_buffer_length_map.insert((br, 0), *size);
+                        changes_sizes_buffer = true;
+                    }
+                }
+                super::BufferLikeResource::StorageBindingArray {
+                    ptr,
+                    array_element_sizes,
+                    binding_location,
+                } => {
+                    let buffer = Some(unsafe { ptr.as_ref() });
+                    let index = (resource_indices.buffers + index) as usize;
+                    encoder.set_buffer(buffer, 0, index);
+                    let br = naga::ResourceBinding {
+                        group: group_index,
+                        binding: *binding_location,
+                    };
+                    for &(array_idx, size) in array_element_sizes {
+                        self.state
+                            .storage_buffer_length_map
+                            .insert((br, array_idx), size);
                         changes_sizes_buffer = true;
                     }
                 }
@@ -408,6 +432,8 @@ impl super::CommandEncoder {
 
 impl super::CommandState {
     fn reset(&mut self) {
+        self.render_pipeline = None;
+        self.render_pipeline_icb = None;
         self.storage_buffer_length_map.clear();
         self.vertex_buffer_size_map.clear();
         self.stage_infos.vs.clear();
@@ -427,19 +453,20 @@ impl super::CommandState {
         let slot = stage_info.sizes_slot?;
 
         result_sizes.clear();
-        result_sizes.extend(stage_info.sized_bindings.iter().map(|br| {
+        result_sizes.extend(stage_info.sized_bindings.iter().map(|(br, array_idx)| {
             self.storage_buffer_length_map
-                .get(br)
+                .get(&(*br, *array_idx))
                 .map(|size| u32::try_from(size.get()).unwrap_or(u32::MAX))
                 .unwrap_or_default()
         }));
 
-        // Extend with the sizes of the mapped vertex buffers, in the order
-        // they were added to the map.
+        // Extend with the sizes of the mapped vertex buffers, in the order they were added
+        // to the map. Note that zeros in the sizes buffer can be for either an unused
+        // binding index (no entry in map) or a zero-size binding (map entry that is zero).
         result_sizes.extend(stage_info.vertex_buffer_mappings.iter().map(|vbm| {
             self.vertex_buffer_size_map
                 .get(&vbm.id)
-                .map(|size| u32::try_from(size.get()).unwrap_or(u32::MAX))
+                .map(|&size| u32::try_from(size).unwrap_or(u32::MAX))
                 .unwrap_or_default()
         }));
 
@@ -457,6 +484,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
         let queue = &self.queue_shared.raw;
         let retain_references = self.shared.settings.retain_command_buffer_references;
+        let relay = self.queue_shared.relay.get();
 
         // Guard against exhausting Metal's command buffer budget. Use the hard
         // limit (`MAX_COMMAND_BUFFERS`) so we fail before Metal can hang inside
@@ -487,8 +515,20 @@ impl crate::CommandEncoder for super::CommandEncoder {
             if let Some(label) = label {
                 cmd_buf_ref.setLabel(Some(&NSString::from_str(label)));
             }
+            // If strict event sync is enabled on this queue, gate the
+            // CB on the relay event at the value the next submit will
+            // signal. The CB pauses at the start until the relay fires.
+            if let Some(relay) = relay {
+                let expected = relay.next_release_value.load(atomic::Ordering::Acquire);
+                cmd_buf_ref.encodeWaitForEvent_value(relay.event.as_ref(), expected);
+            }
             cmd_buf_ref.to_owned()
         });
+
+        // Queries should either be closed out, or cleared in `discard_encoding`.
+        // This assertion is here mainly to facilitate comparison with the other
+        // backends, which clear in `begin_encoding` rather than `discard_encoding`.
+        debug_assert!(self.state.pending_timer_queries.is_empty());
 
         self.raw_cmd_buf = Some(raw);
 
@@ -506,6 +546,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         if let Some(encoder) = self.state.compute.take() {
             encoder.endEncoding();
         }
+        self.state.pending_timer_queries.clear();
+        self.deferred_multi_draws.clear();
+        self.deferred_multi_draw_resources.clear();
         let had_command_buffer = self.raw_cmd_buf.is_some();
         // Clear the Option first so the underlying `metal::CommandBuffer` is
         // dropped before we update the counter.
@@ -533,6 +576,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         Ok(super::CommandBuffer {
             raw: self.raw_cmd_buf.take().unwrap(),
             queue_shared: Arc::clone(&self.queue_shared),
+            _icb_resources: core::mem::take(&mut self.deferred_multi_draw_resources),
         })
     }
 
@@ -540,7 +584,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
     where
         I: Iterator<Item = super::CommandBuffer>,
     {
-        //do nothing
+        // Multi-draw work queued for a pre-pass that was never recorded (say
+        // wgpu-core failed to begin it) must not leak into the next user of
+        // this encoder. `begin_encoding` can't clear it: the pre-pass of a
+        // pass begins its own command buffer before encoding that pass's work.
+        self.deferred_multi_draws.clear();
+        self.deferred_multi_draw_resources.clear();
     }
 
     unsafe fn transition_buffers<'a, T>(&mut self, _barriers: T)
@@ -591,31 +640,50 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) where
         T: Iterator<Item = crate::TextureCopy>,
     {
-        let dst_texture = if src.format != dst.format {
-            let raw_format = self
-                .shared
-                .private_texture_format_caps
-                .map_format(src.format);
-            Cow::Owned(autoreleasepool(|_| {
-                dst.raw.newTextureViewWithPixelFormat(raw_format).unwrap()
-            }))
-        } else {
-            Cow::Borrowed(&dst.raw)
-        };
+        let mut reinterpreted_dst = None;
         let encoder = self.enter_blit();
         for copy in regions {
             let src_origin = conv::map_origin(&copy.src_base.origin);
             let dst_origin = conv::map_origin(&copy.dst_base.origin);
             // no clamping is done: Metal expects physical sizes here
             let extent = conv::map_copy_extent(&copy.size);
+
+            let src_raw = src.raw_plane(copy.src_base.aspect);
+            let dst_raw = dst.raw_plane(copy.dst_base.aspect);
+            // The [`copyFromTexture` docs][1] say that the source and destination must have
+            // "the same pixel format", and `MTLPixelFormat` includes sRGB-ness, although it's
+            // not clear whether the requirement is actually intended to extend to sRGB-ness,
+            // or whether this view creation is necessary under some other reasoning to achieve
+            // WebGPU behavior.
+            //
+            // The view includes all layers and mips, so once created, we can use it for additional
+            // regions.
+            //
+            // [1]: https://developer.apple.com/documentation/metal/mtlblitcommandencoder/copy%28from:to:%29
+            let dst_raw = if src_raw.pixelFormat() != dst_raw.pixelFormat() {
+                assert_eq!(copy.dst_base.aspect, crate::FormatAspects::COLOR);
+                assert_eq!(
+                    src.format.remove_srgb_suffix(),
+                    dst.format.remove_srgb_suffix()
+                );
+                reinterpreted_dst.get_or_insert_with(|| {
+                    autoreleasepool(|_| {
+                        dst_raw
+                            .newTextureViewWithPixelFormat(src_raw.pixelFormat())
+                            .unwrap()
+                    })
+                })
+            } else {
+                dst_raw
+            };
             unsafe {
                 encoder.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                    &src.raw,
+                    src_raw,
                     copy.src_base.array_layer as usize,
                     copy.src_base.mip_level as usize,
                     src_origin,
                     extent,
-                    &dst_texture,
+                    dst_raw,
                     copy.dst_base.array_layer as usize,
                     copy.dst_base.mip_level as usize,
                     dst_origin,
@@ -658,7 +726,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     bytes_per_row as usize,
                     image_byte_stride as usize,
                     conv::map_copy_extent(&extent),
-                    &dst.raw,
+                    dst.raw_plane(copy.texture_base.aspect),
                     copy.texture_base.array_layer as usize,
                     copy.texture_base.mip_level as usize,
                     dst_origin,
@@ -692,7 +760,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 .map_or(0, |v| v as u64 * bytes_per_row);
             unsafe {
                 encoder.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
-                    &src.raw,
+                    src.raw_plane(copy.texture_base.aspect),
                     copy.texture_base.array_layer as usize,
                     copy.texture_base.mip_level as usize,
                     src_origin,
@@ -742,14 +810,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
             _ => {}
         }
     }
-    unsafe fn end_query(&mut self, set: &super::QuerySet, _index: u32) {
+    unsafe fn end_query(&mut self, set: &super::QuerySet, index: u32) {
         match set.ty {
             wgt::QueryType::Occlusion => {
                 self.state
                     .render
                     .as_ref()
                     .unwrap()
-                    .setVisibilityResultMode_offset(MTLVisibilityResultMode::Disabled, 0);
+                    .setVisibilityResultMode_offset(
+                        MTLVisibilityResultMode::Disabled,
+                        index as usize * crate::QUERY_SIZE as usize,
+                    );
             }
             _ => {}
         }
@@ -811,14 +882,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         };
     }
 
-    unsafe fn reset_queries(&mut self, set: &super::QuerySet, range: Range<u32>) {
-        let encoder = self.enter_blit();
-        let raw_range = NSRange {
-            location: range.start as usize * crate::QUERY_SIZE as usize,
-            length: (range.end - range.start) as usize * crate::QUERY_SIZE as usize,
-        };
-        encoder.fillBuffer_range_value(&set.raw_buffer, raw_range, 0);
-    }
+    unsafe fn reset_queries(&mut self, _set: &super::QuerySet, _range: Range<u32>) {}
 
     unsafe fn copy_query_results(
         &mut self,
@@ -876,13 +940,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 if let Some(at) = at.as_ref() {
                     let at_descriptor =
                         unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(i) };
-                    at_descriptor.setTexture(Some(&at.target.view.raw));
+                    at_descriptor.setTexture(Some(&at.target.view.attachment.texture));
+                    at_descriptor.setLevel(at.target.view.attachment.base_mip_level as _);
+                    at_descriptor.setSlice(at.target.view.attachment.base_array_layer as _);
+
                     if let Some(depth_slice) = at.depth_slice {
                         at_descriptor.setDepthPlane(depth_slice as usize);
                     }
                     if let Some(ref resolve) = at.resolve_target {
-                        //Note: the selection of levels and slices is already handled by `TextureView`
-                        at_descriptor.setResolveTexture(Some(&resolve.view.raw));
+                        at_descriptor.setResolveTexture(Some(&resolve.view.attachment.texture));
+                        at_descriptor.setResolveLevel(resolve.view.attachment.base_mip_level as _);
+                        at_descriptor
+                            .setResolveSlice(resolve.view.attachment.base_array_layer as _);
                     }
                     let load_action = if at.ops.contains(crate::AttachmentOps::LOAD) {
                         MTLLoadAction::Load
@@ -906,7 +975,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
             if let Some(ref at) = desc.depth_stencil_attachment {
                 if at.target.view.aspects.contains(crate::FormatAspects::DEPTH) {
                     let at_descriptor = descriptor.depthAttachment();
-                    at_descriptor.setTexture(Some(&at.target.view.raw));
+                    at_descriptor.setTexture(Some(&at.target.view.attachment.texture));
+                    at_descriptor.setLevel(at.target.view.attachment.base_mip_level as _);
+                    at_descriptor.setSlice(at.target.view.attachment.base_array_layer as _);
 
                     let load_action = if at.depth_ops.contains(crate::AttachmentOps::LOAD) {
                         MTLLoadAction::Load
@@ -933,7 +1004,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     .contains(crate::FormatAspects::STENCIL)
                 {
                     let at_descriptor = descriptor.stencilAttachment();
-                    at_descriptor.setTexture(Some(&at.target.view.raw));
+                    at_descriptor.setTexture(Some(&at.target.view.attachment.texture));
+                    at_descriptor.setLevel(at.target.view.attachment.base_mip_level as _);
+                    at_descriptor.setSlice(at.target.view.attachment.base_array_layer as _);
 
                     let load_action = if at.stencil_ops.contains(crate::AttachmentOps::LOAD) {
                         MTLLoadAction::Load
@@ -1077,8 +1150,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
             );
             self.update_bind_group_state(
                 Encoder::Task(&encoder),
-                // All zeros, as ts comes first
-                super::ResourceData::default(),
+                // ts's resources come right after vs's
+                group.counters.vs.clone(),
                 bg_info,
                 dynamic_offsets,
                 group_index,
@@ -1086,7 +1159,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
             );
             self.update_bind_group_state(
                 Encoder::Mesh(&encoder),
-                group.counters.ts.clone(),
+                super::ResourceData {
+                    buffers: group.counters.vs.buffers + group.counters.ts.buffers,
+                    textures: group.counters.vs.textures + group.counters.ts.textures,
+                    samplers: group.counters.vs.samplers + group.counters.ts.samplers,
+                },
                 bg_info,
                 dynamic_offsets,
                 group_index,
@@ -1242,6 +1319,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn set_render_pipeline(&mut self, pipeline: &super::RenderPipeline) {
         self.state.raw_primitive_type = pipeline.raw_primitive_type;
+        self.state.render_pipeline = Some(pipeline.raw.clone());
+        self.state.render_pipeline_icb = pipeline.icb_raw.clone();
         match pipeline.vs_info {
             Some(ref info) => self.state.stage_infos.vs.assign_from(info),
             None => self.state.stage_infos.vs.clear(),
@@ -1362,7 +1441,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn set_index_buffer<'a>(
         &mut self,
-        binding: crate::BufferBinding<'a, super::Buffer>,
+        binding: crate::BufferBinding<'a, super::Buffer, wgt::BufferAddress>,
         format: wgt::IndexFormat,
     ) {
         let (stride, raw_type) = conv::map_index_format(format);
@@ -1377,9 +1456,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
     unsafe fn set_vertex_buffer<'a>(
         &mut self,
         index: u32,
-        binding: crate::BufferBinding<'a, super::Buffer>,
+        binding: crate::BufferBinding<'a, super::Buffer, wgt::BufferAddress>,
     ) {
-        let buffer_index = VERTEX_BUFFER_SLOT_START + index;
+        let buffer_index = MAX_BUFFERS - 1 - index;
         let encoder = self.state.render.as_ref().unwrap();
         unsafe {
             encoder.setVertexBuffer_offset_atIndex(
@@ -1389,15 +1468,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
             )
         };
 
-        let buffer_size = binding.resolve_size();
-        if buffer_size > 0 {
-            self.state.vertex_buffer_size_map.insert(
-                buffer_index,
-                core::num::NonZeroU64::new(buffer_size).unwrap(),
-            );
-        } else {
-            self.state.vertex_buffer_size_map.remove(&buffer_index);
-        }
+        self.state
+            .vertex_buffer_size_map
+            .insert(buffer_index, binding.size);
 
         if let Some((index, sizes)) = self
             .state
@@ -1560,6 +1633,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         mut offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        if unsafe { self.defer_multi_draw_via_icb(IcbDrawKind::Draw, buffer, offset, draw_count) } {
+            return;
+        }
         let encoder = self.state.render.as_ref().unwrap();
         for _ in 0..draw_count {
             unsafe {
@@ -1579,6 +1655,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
         mut offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        let kind = {
+            let index = self.state.index.as_ref().unwrap();
+            IcbDrawKind::DrawIndexed {
+                index_buffer: unsafe { index.buffer_ptr.as_ref() }.retain(),
+                index_offset: index.offset,
+                raw_index_type: index.raw_type,
+            }
+        };
+        if unsafe { self.defer_multi_draw_via_icb(kind, buffer, offset, draw_count) } {
+            return;
+        }
         let encoder = self.state.render.as_ref().unwrap();
         let index = self.state.index.as_ref().unwrap();
         for _ in 0..draw_count {
@@ -1602,6 +1689,23 @@ impl crate::CommandEncoder for super::CommandEncoder {
         mut offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        let kind = {
+            let ts = self.state.stage_infos.ts.raw_wg_size;
+            let ms = self.state.stage_infos.ms.raw_wg_size;
+            IcbDrawKind::DrawMeshTasks {
+                threadgroup_sizes: [
+                    ts.width as u32,
+                    ts.height as u32,
+                    ts.depth as u32,
+                    ms.width as u32,
+                    ms.height as u32,
+                    ms.depth as u32,
+                ],
+            }
+        };
+        if unsafe { self.defer_multi_draw_via_icb(kind, buffer, offset, draw_count) } {
+            return;
+        }
         let encoder = self.state.render.as_ref().unwrap();
         for _ in 0..draw_count {
             unsafe {
@@ -1646,6 +1750,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
         _max_count: u32,
     ) {
         unreachable!()
+    }
+
+    unsafe fn encode_deferred_multi_draws(&mut self) {
+        unsafe { self.encode_deferred_icb_generation() }
     }
 
     // compute
@@ -1770,7 +1878,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
     }
 
-    unsafe fn dispatch(&mut self, count: [u32; 3]) {
+    unsafe fn dispatch_workgroups(&mut self, count: [u32; 3]) {
         if count[0] > 0 && count[1] > 0 && count[2] > 0 {
             let encoder = self.state.compute.as_ref().unwrap();
             let raw_count = MTLSize {
@@ -1785,7 +1893,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
     }
 
-    unsafe fn dispatch_indirect(&mut self, buffer: &super::Buffer, offset: wgt::BufferAddress) {
+    unsafe fn dispatch_workgroups_indirect(
+        &mut self,
+        buffer: &super::Buffer,
+        offset: wgt::BufferAddress,
+    ) {
         let encoder = self.state.compute.as_ref().unwrap();
         unsafe {
             encoder
@@ -1878,6 +1990,42 @@ impl crate::CommandEncoder for super::CommandEncoder {
             residency_set.addAllocation(ProtocolObject::from_ref(&*dependency.raw));
         }
         residency_set.commit();
+    }
+
+    unsafe fn begin_ray_tracing_pass(&mut self, _desc: &crate::RayTracingPassDescriptor) {
+        unreachable!("Ray tracing pipelines not supported")
+    }
+
+    unsafe fn end_ray_tracing_pass(&mut self) {
+        unreachable!("Ray tracing pipelines not supported")
+    }
+
+    unsafe fn set_ray_tracing_pipeline(
+        &mut self,
+        _pipeline: &<Self::A as crate::Api>::RayTracingPipeline,
+    ) {
+        unreachable!("Ray tracing pipelines not supported")
+    }
+
+    unsafe fn trace_rays(
+        &mut self,
+        _count: [u32; 3],
+        _ray_generation_group_data: crate::PipelineGroupData<super::Buffer>,
+        _miss_group_data: crate::PipelineGroupData<super::Buffer>,
+        _intersection_group_data: crate::PipelineGroupData<super::Buffer>,
+    ) {
+        unreachable!("Ray tracing pipelines not supported")
+    }
+
+    unsafe fn trace_rays_indirect(
+        &mut self,
+        _buffer: &super::Buffer,
+        _offset: wgt::BufferAddress,
+        _ray_generation_group_data: crate::PipelineGroupData<super::Buffer>,
+        _miss_group_data: crate::PipelineGroupData<super::Buffer>,
+        _intersection_group_data: crate::PipelineGroupData<super::Buffer>,
+    ) {
+        unreachable!("Ray tracing pipelines not supported")
     }
 }
 

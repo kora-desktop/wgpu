@@ -1,7 +1,9 @@
 /*!
 # OpenGL ES3 API (aka GLES3).
 
-Designed to work on Linux and Android, with context provided by EGL.
+Designed to work on platforms with context provided by EGL or WGL, including
+Linux and Android via EGL, and Windows via WGL by default or ANGLE/EGL with
+`cfg(windows_angle)`.
 
 ## Texture views
 
@@ -79,47 +81,46 @@ we don't bother with that combination.
 
 */
 
-///cbindgen:ignore
-#[cfg(not(any(windows, webgl)))]
-mod egl;
-#[cfg(Emscripten)]
-mod emscripten;
-#[cfg(webgl)]
-mod web;
-#[cfg(windows)]
-mod wgl;
-
 mod adapter;
 mod command;
 mod conv;
 mod device;
+
+#[cfg(all(unix, native))]
+pub use device::ImportTextureError;
+
+///cbindgen:ignore
+#[cfg(all(not(webgl), any(not(windows), windows_angle)))]
+mod egl;
+#[cfg(all(not(webgl), any(not(windows), windows_angle)))]
+mod es_functions;
+#[cfg(all(not(webgl), any(not(windows), windows_angle)))]
+pub use self::egl::{AdapterContext, AdapterContextLock, Instance, Surface};
+
+#[cfg(Emscripten)]
+mod emscripten;
+
 mod fence;
 mod queue;
 
+#[cfg(webgl)]
+mod web;
+#[cfg(webgl)]
+pub use self::web::{AdapterContext, Instance, Surface};
+
+#[cfg(all(windows, not(webgl), not(windows_angle)))]
+mod wgl;
+#[cfg(all(windows, not(webgl), not(windows_angle)))]
+pub use self::wgl::{AdapterContext, AdapterContextLock, Instance, Surface};
+
 pub use fence::Fence;
 
-#[cfg(not(any(windows, webgl)))]
-pub use self::egl::{AdapterContext, AdapterContextLock};
-#[cfg(not(any(windows, webgl)))]
-pub use self::egl::{Instance, Surface};
-
-#[cfg(webgl)]
-pub use self::web::AdapterContext;
-#[cfg(webgl)]
-pub use self::web::{Instance, Surface};
-
-#[cfg(windows)]
-use self::wgl::AdapterContext;
-#[cfg(windows)]
-pub use self::wgl::{Instance, Surface};
-
-use alloc::{boxed::Box, string::String, string::ToString as _, sync::Arc, vec::Vec};
-use core::{
-    fmt,
-    ops::Range,
-    sync::atomic::{AtomicU32, AtomicU8},
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
+use core::{fmt, ops::Range};
+use wgpu_sync::{
+    atomic::{AtomicU32, AtomicU8},
+    Mutex,
 };
-use parking_lot::Mutex;
 
 use arrayvec::ArrayVec;
 use glow::HasContext;
@@ -168,6 +169,7 @@ impl crate::Api for Api {
     type ShaderModule = ShaderModule;
     type RenderPipeline = RenderPipeline;
     type ComputePipeline = ComputePipeline;
+    type RayTracingPipeline = RayTracingPipeline;
 }
 
 crate::impl_dyn_resource!(
@@ -187,6 +189,7 @@ crate::impl_dyn_resource!(
     QuerySet,
     Queue,
     RenderPipeline,
+    RayTracingPipeline,
     Sampler,
     ShaderModule,
     Surface,
@@ -234,6 +237,25 @@ bitflags::bitflags! {
         const FULLY_FEATURED_INSTANCING = 1 << 16;
         /// Supports direct multisampled rendering to a texture without needing a resolve texture.
         const MULTISAMPLED_RENDER_TO_TEXTURE = 1 << 17;
+        /// Supports norm16 sized internal formats as filterable sampled
+        /// textures, with UNORM variants also color-renderable. SNORM
+        /// renderability is gated on `TEXTURE_FORMAT_SNORM16_RENDERABLE`.
+        const TEXTURE_FORMAT_NORM16 = 1 << 18;
+        /// Supports SNORM 16-bit formats as color attachments. Requires
+        /// `GL_EXT_render_snorm` (in addition to `GL_EXT_texture_norm16`
+        /// on GLES) - desktop GL alone only "optionally" renders SNORM 16.
+        const TEXTURE_FORMAT_SNORM16_RENDERABLE = 1 << 19;
+        /// Supports norm16 sized internal formats as image-load/store targets.
+        /// Desktop GL >= 4.2 (core image-format list) or pre-4.2 with
+        /// `GL_ARB_shader_image_load_store`; GLES needs `GL_NV_image_formats`
+        /// (which itself depends on `GL_EXT_texture_norm16`).
+        const TEXTURE_FORMAT_NORM16_STORAGE = 1 << 20;
+        /// Supports importing DMA-BUFs as EGL images via `EGL_EXT_image_dma_buf_import`.
+        #[cfg(all(unix, native))]
+        const EGL_IMAGE_DMA_BUF_IMPORT = 1 << 21;
+        /// Supports explicit DRM format modifiers via `EGL_EXT_image_dma_buf_import_modifiers`.
+        #[cfg(all(unix, native))]
+        const EGL_IMAGE_DMA_BUF_IMPORT_MODIFIERS = 1 << 22;
     }
 }
 
@@ -250,6 +272,9 @@ bitflags::bitflags! {
         const MESA_I915_SRGB_SHADER_CLEAR = 1 << 0;
         /// Buffer map must emulated because it is not supported natively
         const EMULATE_BUFFER_MAP = 1 << 1;
+        /// `glCopyBufferSubData` can crash the driver: upload, clear and copy buffers
+        /// with `glBufferSubData` instead.
+        const AVOID_COPY_BUFFER_SUB_DATA = 1 << 2;
     }
 }
 
@@ -280,6 +305,8 @@ struct AdapterShared {
     shading_language_version: naga::back::glsl::Version,
     next_shader_id: AtomicU32,
     program_cache: Mutex<ProgramCache>,
+    /// Identifies the driver whose program binaries a [`PipelineCache`] holds, when it has any.
+    pipeline_cache_key: Option<[u8; 16]>,
     es: bool,
 
     /// Result of `gl.get_parameter_i32(glow::MAX_SAMPLES)`.
@@ -288,10 +315,43 @@ struct AdapterShared {
     max_msaa_samples: i32,
 }
 
+impl fmt::Debug for AdapterShared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            context: _, // may or may not implement Debug depending on platform
+            private_caps,
+            features,
+            limits,
+            workarounds,
+            options,
+            shading_language_version,
+            next_shader_id,
+            program_cache: _,
+            es,
+            pipeline_cache_key,
+            max_msaa_samples,
+        } = self;
+        f.debug_struct("AdapterShared")
+            .field("private_caps", private_caps)
+            .field("features", features)
+            .field("limits", limits)
+            .field("workarounds", workarounds)
+            .field("options", options)
+            .field("shading_language_version", shading_language_version)
+            .field("next_shader_id", next_shader_id)
+            .field("es", es)
+            .field("max_msaa_samples", max_msaa_samples)
+            .field("pipeline_cache_key", pipeline_cache_key)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
 pub struct Adapter {
     shared: Arc<AdapterShared>,
 }
 
+#[derive(Debug)]
 pub struct Device {
     shared: Arc<AdapterShared>,
     main_vao: glow::VertexArray,
@@ -307,11 +367,13 @@ impl Drop for Device {
     }
 }
 
+#[derive(Debug)]
 pub struct ShaderClearProgram {
     pub program: glow::Program,
     pub color_uniform_location: glow::UniformLocation,
 }
 
+#[derive(Debug)]
 pub struct Queue {
     shared: Arc<AdapterShared>,
     features: wgt::Features,
@@ -341,17 +403,31 @@ impl Drop for Queue {
 pub struct Buffer {
     raw: Option<glow::Buffer>,
     target: BindTarget,
-    size: wgt::BufferAddress,
     /// Flags to use within calls to [`Device::map_buffer`](crate::Device::map_buffer).
     map_flags: u32,
-    data: Option<Arc<MaybeMutex<Vec<u8>>>>,
-    offset_of_current_mapping: Arc<MaybeMutex<wgt::BufferAddress>>,
+    /// Buffer mapping state.
+    ///
+    /// If locked concurrently with the GL context, the GL context should be locked first.
+    map_state: Arc<Mutex<BufferMapState>>,
+    /// Set when the buffer wraps an externally-owned GL name created via
+    /// [`Device::buffer_from_raw`](crate::gles::Device::buffer_from_raw).
+    ///
+    /// `Buffer` is `Clone`, so the guard is shared via `Arc`
+    /// and only fires its callback once every clone is dropped.
+    drop_guard: Option<Arc<crate::DropGuard>>,
+}
+
+#[derive(Clone, Debug)]
+struct BufferMapState {
+    /// True if the GL buffer is actually mapped, i.e. not "fake-mapped" with
+    /// an empty slice
+    mapped: bool,
+    data: Option<Vec<u8>>,
+    offset_of_current_mapping: wgt::BufferAddress,
 }
 
 #[cfg(send_sync)]
-unsafe impl Sync for Buffer {}
-#[cfg(send_sync)]
-unsafe impl Send for Buffer {}
+static_assertions::assert_impl_all!(Buffer: Send, Sync);
 
 impl crate::DynBuffer for Buffer {}
 
@@ -412,8 +488,15 @@ pub struct Texture {
     pub format_desc: TextureFormatDesc,
     pub copy_size: CopyExtent,
 
-    // The `drop_guard` field must be the last field of this struct so it is dropped last.
-    // Do not add new fields after it.
+    /// `Some` marks the underlying GL object as externally owned: wgpu-hal
+    /// never deletes it (the guard's callback, if any, fires instead).
+    ///
+    /// On WebGL every handle also holds a slot in glow's resource tracker.
+    /// `destroy_texture` always releases that slot: by deleting the texture
+    /// when we own it, or by `unregister_external_texture` when we don't.
+    ///
+    /// The `drop_guard` field must be the last field of this struct so it is
+    /// dropped last. Do not add new fields after it.
     pub drop_guard: Option<crate::DropGuard>,
 }
 
@@ -447,73 +530,26 @@ impl Texture {
         }
     }
 
-    /// Returns the `target`, whether the image is 3d and whether the image is a cubemap.
+    /// Returns the GL texture bind target for a texture descriptor.
     fn get_info_from_desc(desc: &TextureDescriptor) -> u32 {
-        match desc.dimension {
-            // WebGL (1 and 2) as well as some GLES versions do not have 1D textures, so we are
-            // doing `TEXTURE_2D` instead
-            wgt::TextureDimension::D1 => glow::TEXTURE_2D,
-            wgt::TextureDimension::D2 => {
-                // HACK: detect a cube map; forces cube compatible textures to be cube textures
-                match (desc.is_cube_compatible(), desc.size.depth_or_array_layers) {
-                    (false, 1) => glow::TEXTURE_2D,
-                    (false, _) => glow::TEXTURE_2D_ARRAY,
-                    (true, 6) => glow::TEXTURE_CUBE_MAP,
-                    (true, _) => glow::TEXTURE_CUBE_MAP_ARRAY,
-                }
-            }
-            wgt::TextureDimension::D3 => glow::TEXTURE_3D,
-        }
+        Self::target_for_view_dimension(
+            desc.texture_binding_view_dimension
+                .expect("GLES requires a texture binding view dimension"),
+        )
     }
 
-    /// More information can be found in issues #1614 and #1574
-    fn log_failing_target_heuristics(view_dimension: wgt::TextureViewDimension, target: u32) {
-        let expected_target = match view_dimension {
-            wgt::TextureViewDimension::D1 => glow::TEXTURE_2D,
-            wgt::TextureViewDimension::D2 => glow::TEXTURE_2D,
+    /// GL bind target corresponding to a view dimension.
+    ///
+    /// 1D collapses to `TEXTURE_2D`: WebGL (1 and 2) as well as some GLES
+    /// versions do not have 1D textures.
+    fn target_for_view_dimension(view_dimension: wgt::TextureViewDimension) -> BindTarget {
+        match view_dimension {
+            wgt::TextureViewDimension::D1 | wgt::TextureViewDimension::D2 => glow::TEXTURE_2D,
             wgt::TextureViewDimension::D2Array => glow::TEXTURE_2D_ARRAY,
             wgt::TextureViewDimension::Cube => glow::TEXTURE_CUBE_MAP,
             wgt::TextureViewDimension::CubeArray => glow::TEXTURE_CUBE_MAP_ARRAY,
             wgt::TextureViewDimension::D3 => glow::TEXTURE_3D,
-        };
-
-        if expected_target == target {
-            return;
         }
-
-        let buffer;
-        let got = match target {
-            glow::TEXTURE_2D => "D2",
-            glow::TEXTURE_2D_ARRAY => "D2Array",
-            glow::TEXTURE_CUBE_MAP => "Cube",
-            glow::TEXTURE_CUBE_MAP_ARRAY => "CubeArray",
-            glow::TEXTURE_3D => "D3",
-            target => {
-                buffer = target.to_string();
-                &buffer
-            }
-        };
-
-        log::error!(
-            concat!(
-                "wgpu-hal heuristics assumed that ",
-                "the view dimension will be equal to `{}` rather than `{:?}`.\n",
-                "`D2` textures with ",
-                "`depth_or_array_layers == 1` ",
-                "are assumed to have view dimension `D2`\n",
-                "`D2` textures with ",
-                "`depth_or_array_layers > 1` ",
-                "are assumed to have view dimension `D2Array`\n",
-                "`D2` textures with ",
-                "`depth_or_array_layers == 6` ",
-                "are assumed to have view dimension `Cube`\n",
-                "`D2` textures with ",
-                "`depth_or_array_layers > 6 && depth_or_array_layers % 6 == 0` ",
-                "are assumed to have view dimension `CubeArray`\n",
-            ),
-            got,
-            view_dimension,
-        );
     }
 }
 
@@ -607,8 +643,14 @@ impl crate::DynBindGroup for BindGroup {}
 type ShaderId = u32;
 
 #[derive(Debug)]
+pub enum ShaderModuleSource {
+    Naga(crate::NagaShader),
+    Passthrough { source: String },
+}
+
+#[derive(Debug)]
 pub struct ShaderModule {
-    source: crate::NagaShader,
+    source: ShaderModuleSource,
     label: Option<String>,
     id: ShaderId,
 }
@@ -654,7 +696,7 @@ struct VertexBufferDesc {
 #[derive(Clone, Debug)]
 struct ImmediateDesc {
     location: glow::UniformLocation,
-    ty: naga::TypeInner,
+    ty: nt::glsl::GlslUniformType,
     offset: u32,
     size_bytes: u32,
 }
@@ -676,6 +718,11 @@ struct PipelineInner {
     immediates_descs: ArrayVec<ImmediateDesc, MAX_IMMEDIATES_COMMANDS>,
     clip_distance_count: u32,
 }
+
+#[cfg(send_sync)]
+unsafe impl Sync for PipelineInner {}
+#[cfg(send_sync)]
+unsafe impl Send for PipelineInner {}
 
 #[derive(Clone, Debug)]
 struct DepthState {
@@ -702,7 +749,7 @@ struct ColorTargetDesc {
     blend: Option<BlendDesc>,
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 struct ProgramStage {
     naga_stage: naga::ShaderStage,
     shader_id: ShaderId,
@@ -711,7 +758,7 @@ struct ProgramStage {
     constant_hash: Vec<u8>,
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 struct ProgramCacheKey {
     stages: ArrayVec<ProgramStage, 3>,
     group_to_binding_to_slot: Box<[Option<Box<[u8]>>]>,
@@ -723,7 +770,7 @@ type ProgramCache = FastHashMap<ProgramCacheKey, Result<Arc<PipelineInner>, crat
 pub struct RenderPipeline {
     inner: Arc<PipelineInner>,
     primitive: wgt::PrimitiveState,
-    vertex_buffers: Box<[VertexBufferDesc]>,
+    vertex_buffers: Box<[Option<VertexBufferDesc>]>,
     vertex_attributes: Box<[AttributeDesc]>,
     color_targets: Box<[ColorTargetDesc]>,
     depth: Option<DepthState>,
@@ -735,21 +782,26 @@ pub struct RenderPipeline {
 impl crate::DynRenderPipeline for RenderPipeline {}
 
 #[cfg(send_sync)]
-unsafe impl Sync for RenderPipeline {}
-#[cfg(send_sync)]
-unsafe impl Send for RenderPipeline {}
+static_assertions::assert_impl_all!(RenderPipeline: Send, Sync);
 
 #[derive(Debug)]
 pub struct ComputePipeline {
     inner: Arc<PipelineInner>,
 }
 
-impl crate::DynComputePipeline for ComputePipeline {}
+impl crate::ComputePipeline for ComputePipeline {
+    fn get_subgroup_size(&self) -> Option<u32> {
+        None
+    }
+}
+
+#[derive(Debug)]
+pub struct RayTracingPipeline {}
+
+impl crate::DynRayTracingPipeline for RayTracingPipeline {}
 
 #[cfg(send_sync)]
-unsafe impl Sync for ComputePipeline {}
-#[cfg(send_sync)]
-unsafe impl Send for ComputePipeline {}
+static_assertions::assert_impl_all!(ComputePipeline: Send, Sync);
 
 #[derive(Debug)]
 pub struct QuerySet {
@@ -764,10 +816,118 @@ pub struct AccelerationStructure;
 
 impl crate::DynAccelerationStructure for AccelerationStructure {}
 
+/// Linked program binaries, keyed by the GLSL they were linked from.
+///
+/// Loading a binary skips the driver's compile and link, the slowest part of a pipeline on phones.
+#[derive(Debug, Default)]
+pub struct PipelineCache {
+    programs: Mutex<FastHashMap<String, CachedProgram>>,
+}
+
 #[derive(Debug)]
-pub struct PipelineCache;
+struct CachedProgram {
+    format: u32,
+    binary: Vec<u8>,
+    /// Loaded or linked since the cache was created; only these are written back.
+    used: bool,
+}
 
 impl crate::DynPipelineCache for PipelineCache {}
+
+impl PipelineCache {
+    /// Reads the programs `to_data` wrote, up to the first entry that does not parse.
+    fn from_data(mut data: &[u8]) -> Self {
+        fn take<'a>(data: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+            let (head, tail) = data.split_at_checked(len)?;
+            *data = tail;
+            Some(head)
+        }
+        fn take_u32(data: &mut &[u8]) -> Option<u32> {
+            Some(u32::from_le_bytes(take(data, 4)?.try_into().ok()?))
+        }
+
+        let mut programs = FastHashMap::default();
+        while !data.is_empty() {
+            let Some((key, format, binary)) = (|| {
+                let key_len = take_u32(&mut data)? as usize;
+                let key = core::str::from_utf8(take(&mut data, key_len)?).ok()?;
+                let format = take_u32(&mut data)?;
+                let binary_len = take_u32(&mut data)? as usize;
+                Some((key, format, take(&mut data, binary_len)?))
+            })() else {
+                log::warn!("Ignoring the rest of a truncated GL pipeline cache");
+                break;
+            };
+            programs.insert(
+                String::from(key),
+                CachedProgram {
+                    format,
+                    binary: binary.to_vec(),
+                    used: false,
+                },
+            );
+        }
+
+        Self {
+            programs: Mutex::new(programs),
+        }
+    }
+
+    /// Writes the programs used since the cache was created, so stale ones age out.
+    fn to_data(&self) -> Vec<u8> {
+        let mut data = Vec::new();
+        for (key, program) in self.programs.lock().iter().filter(|(_, p)| p.used) {
+            data.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            data.extend_from_slice(key.as_bytes());
+            data.extend_from_slice(&program.format.to_le_bytes());
+            data.extend_from_slice(&(program.binary.len() as u32).to_le_bytes());
+            data.extend_from_slice(&program.binary);
+        }
+        data
+    }
+
+    /// Loads the binary linked from `key` into `program`, if the driver still accepts it.
+    unsafe fn load(&self, gl: &glow::Context, program: glow::Program, key: &str) -> bool {
+        // Not held while the driver loads, so builds on other threads go on.
+        let binary = {
+            let mut programs = self.programs.lock();
+            let Some(cached) = programs.get_mut(key) else {
+                return false;
+            };
+            cached.used = true;
+            glow::ProgramBinary {
+                buffer: cached.binary.clone(),
+                format: cached.format,
+            }
+        };
+        unsafe { gl.program_binary(program, &binary) };
+        if unsafe { gl.get_program_link_status(program) } {
+            true
+        } else {
+            // A driver may reject its own binary, after an update for one; the program is linked
+            // from source instead and stored again.
+            log::debug!("The driver rejected a cached GL program binary");
+            self.programs.lock().remove(key);
+            false
+        }
+    }
+
+    /// Stores the binary of a freshly linked `program`.
+    unsafe fn store(&self, gl: &glow::Context, program: glow::Program, key: String) {
+        if let Some(binary) = unsafe { gl.get_program_binary(program) } {
+            if !binary.buffer.is_empty() {
+                self.programs.lock().insert(
+                    key,
+                    CachedProgram {
+                        format: binary.format,
+                        binary: binary.buffer,
+                        used: true,
+                    },
+                );
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct StencilOps {
@@ -943,7 +1103,7 @@ enum Command {
     ClearDepth(f32),
     ClearStencil(u32),
     // Clearing both the depth and stencil buffer individually appears to
-    // result in the stencil buffer failing to clear, atleast in WebGL.
+    // result in the stencil buffer failing to clear, at least in WebGL.
     // It is also more efficient to emit a single command instead of two for
     // this.
     ClearDepthAndStencil(f32, u32),
@@ -1111,30 +1271,41 @@ fn gl_debug_message_callback(source: u32, gltype: u32, id: u32, severity: u32, m
 
     #[cfg(feature = "validation_canary")]
     if cfg!(debug_assertions) && log_severity == log::Level::Error {
+        use alloc::string::ToString as _;
+
         // Set canary and continue
         crate::VALIDATION_CANARY.add(message.to_string());
     }
 }
 
-// If we are using `std`, then use `Mutex` to provide `Send` and `Sync`
-cfg_if::cfg_if! {
-    if #[cfg(gles_with_std)] {
-        type MaybeMutex<T> = std::sync::Mutex<T>;
+#[cfg(test)]
+mod pipeline_cache_tests {
+    use super::{CachedProgram, PipelineCache};
 
-        fn lock<T>(mutex: &MaybeMutex<T>) -> std::sync::MutexGuard<'_, T> {
-            mutex.lock().unwrap()
+    #[test]
+    fn used_programs_survive_a_round_trip_and_truncation_is_ignored() {
+        let cache = PipelineCache::default();
+        for (key, used) in [("used", true), ("stale", false)] {
+            cache.programs.lock().insert(
+                key.into(),
+                CachedProgram {
+                    format: 7,
+                    binary: vec![1, 2, 3],
+                    used,
+                },
+            );
         }
-    } else {
-        // It should be impossible for any build configuration to trigger this error
-        // It is intended only as a guard against changes elsewhere causing the use of
-        // `RefCell` here to become unsound.
-        #[cfg(all(send_sync, not(feature = "fragile-send-sync-non-atomic-wasm")))]
-        compile_error!("cannot provide non-fragile Send+Sync without std");
 
-        type MaybeMutex<T> = core::cell::RefCell<T>;
+        let data = cache.to_data();
+        let read = PipelineCache::from_data(&data);
+        let programs = read.programs.lock();
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs["used"].format, 7);
+        assert_eq!(programs["used"].binary, [1, 2, 3]);
 
-        fn lock<T>(mutex: &MaybeMutex<T>) -> core::cell::RefMut<'_, T> {
-            mutex.borrow_mut()
-        }
+        assert!(PipelineCache::from_data(&data[..data.len() - 1])
+            .programs
+            .lock()
+            .is_empty());
     }
 }

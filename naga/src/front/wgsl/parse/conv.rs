@@ -145,6 +145,7 @@ pub fn map_built_in(
         "object_to_world" => crate::BuiltIn::ObjectToWorld,
         "world_to_object" => crate::BuiltIn::WorldToObject,
         "hit_kind" => crate::BuiltIn::HitKind,
+        "hit_barycentrics" => crate::BuiltIn::HitBarycentrics,
         _ => return Err(Box::new(Error::UnknownBuiltin(span))),
     };
     match built_in {
@@ -172,12 +173,19 @@ pub fn map_built_in(
     Ok(built_in)
 }
 
-pub fn map_interpolation(word: &str, span: Span) -> Result<'_, crate::Interpolation> {
+pub fn map_interpolation(
+    enable_extensions: &EnableExtensions,
+    word: &str,
+    span: Span,
+) -> Result<'static, crate::Interpolation> {
     match word {
         "linear" => Ok(crate::Interpolation::Linear),
         "flat" => Ok(crate::Interpolation::Flat),
         "perspective" => Ok(crate::Interpolation::Perspective),
-        "per_vertex" => Ok(crate::Interpolation::PerVertex),
+        "per_vertex" => {
+            enable_extensions.require(ImplementedEnableExtension::WgpuPerVertex, span)?;
+            Ok(crate::Interpolation::PerVertex)
+        }
         _ => Err(Box::new(Error::UnknownAttribute(span))),
     }
 }
@@ -414,6 +422,7 @@ pub enum TypeGenerator {
     BindingArray,
     AccelerationStructure,
     RayQuery,
+    HitObject,
     CooperativeMatrix {
         columns: crate::CooperativeSize,
         rows: crate::CooperativeSize,
@@ -455,6 +464,8 @@ pub fn map_predeclared_type(
         "i32" => Ti::Scalar(Sc::I32).into(),
         "u32" => Ti::Scalar(Sc::U32).into(),
         "f32" => Ti::Scalar(Sc::F32).into(),
+        "i16" => Ti::Scalar(Sc::I16).into(),
+        "u16" => Ti::Scalar(Sc::U16).into(),
         "f16" => Ti::Scalar(Sc::F16).into(),
         "i64" => Ti::Scalar(Sc::I64).into(),
         "u64" => Ti::Scalar(Sc::U64).into(),
@@ -548,6 +559,8 @@ pub fn map_predeclared_type(
         "acceleration_structure" => TypeGenerator::AccelerationStructure.into(),
         // ray query
         "ray_query" => TypeGenerator::RayQuery.into(),
+        // hit object
+        "hit_object" => TypeGenerator::HitObject.into(),
         // cooperative matrix
         "coop_mat8x8" => TypeGenerator::CooperativeMatrix {
             columns: crate::CooperativeSize::Eight,
@@ -566,6 +579,12 @@ pub fn map_predeclared_type(
         PredeclaredType::TypeInner(ref ty) if ty.scalar() == Some(Sc::F16) => {
             Some(&[ImplementedEnableExtension::F16])
         }
+        PredeclaredType::TypeInner(ref ty) if ty.scalar() == Some(Sc::F64) => {
+            Some(&[ImplementedEnableExtension::WgpuF64])
+        }
+        PredeclaredType::TypeInner(ref ty) if matches!(ty.scalar(), Some(s) if s == Sc::I16 || s == Sc::U16) => {
+            Some(&[ImplementedEnableExtension::WgpuInt16])
+        }
         PredeclaredType::RayDesc
         | PredeclaredType::RayIntersection
         | PredeclaredType::TypeGenerator(TypeGenerator::AccelerationStructure)
@@ -573,8 +592,14 @@ pub fn map_predeclared_type(
             ImplementedEnableExtension::WgpuRayQuery,
             ImplementedEnableExtension::WgpuRayTracingPipeline,
         ]),
+        PredeclaredType::TypeGenerator(TypeGenerator::HitObject) => {
+            Some(&[ImplementedEnableExtension::WgpuRayTracingInvocationReorder])
+        }
         PredeclaredType::TypeGenerator(TypeGenerator::CooperativeMatrix { .. }) => {
             Some(&[ImplementedEnableExtension::WgpuCooperativeMatrix])
+        }
+        PredeclaredType::TypeGenerator(TypeGenerator::BindingArray) => {
+            Some(&[ImplementedEnableExtension::WgpuBindingArray])
         }
         _ => None,
     };

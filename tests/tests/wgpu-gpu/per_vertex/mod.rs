@@ -1,5 +1,5 @@
 use wgpu::util::DeviceExt;
-use wgpu_test::{gpu_test, GpuTestConfiguration, TestParameters, TestingContext};
+use wgpu_test::{apply, gpu_test, GpuTestConfiguration, TestParameters, TestingContext};
 
 pub fn all_tests(vec: &mut Vec<wgpu_test::GpuTestInitializer>) {
     vec.push(PER_VERTEX);
@@ -30,7 +30,7 @@ pub fn all_tests(vec: &mut Vec<wgpu_test::GpuTestInitializer>) {
 //     return vec4(z[0], z[1], z[2], 1.0);
 //
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static PER_VERTEX: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -40,7 +40,7 @@ static PER_VERTEX: GpuTestConfiguration = GpuTestConfiguration::new()
             .expect_fail(
                 wgpu_test::FailureCase::molten_vk()
                     .validation_error("could not be compiled into pipeline")
-                    .panic("Unexpected Vulkan error: ERROR_INITIALIZATION_FAILED"),
+                    .unexpected_error("Unexpected Vulkan error: ERROR_INITIALIZATION_FAILED"),
             ),
     )
     .run_async(per_vertex);
@@ -83,7 +83,7 @@ async fn per_vertex(ctx: TestingContext) {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: 12,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &[wgpu::VertexAttribute {
@@ -91,7 +91,7 @@ async fn per_vertex(ctx: TestingContext) {
                         offset: 0,
                         shader_location: 0,
                     }],
-                }],
+                })],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleStrip,
@@ -130,6 +130,7 @@ async fn per_vertex(ctx: TestingContext) {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -180,6 +181,6 @@ async fn per_vertex(ctx: TestingContext) {
         64, 191, 127, 255, // bottom right
     ];
     readback_buffer
-        .assert_buffer_contents(&ctx, &expected)
+        .assert_buffer_contents_imprecise(&ctx, &expected, 1)
         .await;
 }

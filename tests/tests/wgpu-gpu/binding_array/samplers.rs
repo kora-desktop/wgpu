@@ -2,14 +2,14 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use wgpu::*;
 use wgpu_test::{
-    gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters, TestingContext,
+    apply, gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters, TestingContext,
 };
 
 pub fn all_tests(tests: &mut Vec<GpuTestInitializer>) {
     tests.extend([BINDING_ARRAY_SAMPLERS, PARTIAL_BINDING_ARRAY_SAMPLERS]);
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static BINDING_ARRAY_SAMPLERS: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -32,7 +32,7 @@ static BINDING_ARRAY_SAMPLERS: GpuTestConfiguration = GpuTestConfiguration::new(
     )
     .run_async(|ctx| async move { binding_array_samplers(ctx, false).await });
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static PARTIAL_BINDING_ARRAY_SAMPLERS: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -58,6 +58,7 @@ static PARTIAL_BINDING_ARRAY_SAMPLERS: GpuTestConfiguration = GpuTestConfigurati
 
 async fn binding_array_samplers(ctx: TestingContext, partially_bound: bool) {
     let shader = r#"
+        enable wgpu_binding_array;
         @group(0) @binding(0)
         var samplers: binding_array<sampler>;
         @group(0) @binding(1)
@@ -102,6 +103,7 @@ async fn binding_array_samplers(ctx: TestingContext, partially_bound: bool) {
         format: TextureFormat::Rgba8Unorm,
         usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
 
     ctx.queue.write_texture(
@@ -267,7 +269,7 @@ async fn binding_array_samplers(ctx: TestingContext, partially_bound: bool) {
     readback_buffer.slice(..).map_async(MapMode::Read, |_| {});
     ctx.device.poll(PollType::wait_indefinitely()).unwrap();
 
-    let readback_buffer_slice = readback_buffer.slice(..).get_mapped_range();
+    let readback_buffer_slice = readback_buffer.slice(..).get_mapped_range().unwrap();
 
     assert_eq!(&readback_buffer_slice[0..8], &expected_output[..]);
 }

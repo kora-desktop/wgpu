@@ -271,15 +271,18 @@ ObjectDefineProperty(GPUSupportedLimitsPrototype, privateCustomInspect, {
           "maxTextureDimension3D",
           "maxTextureArrayLayers",
           "maxBindGroups",
-          // TODO(@crowlKats): support max_bind_groups_plus_vertex_buffers
-          // "maxBindGroupsPlusVertexBuffers",
+          "maxBindGroupsPlusVertexBuffers",
           "maxBindingsPerBindGroup",
           "maxDynamicUniformBuffersPerPipelineLayout",
           "maxDynamicStorageBuffersPerPipelineLayout",
           "maxSampledTexturesPerShaderStage",
           "maxSamplersPerShaderStage",
           "maxStorageBuffersPerShaderStage",
+          "maxStorageBuffersInVertexStage",
+          "maxStorageBuffersInFragmentStage",
           "maxStorageTexturesPerShaderStage",
+          "maxStorageTexturesInVertexStage",
+          "maxStorageTexturesInFragmentStage",
           "maxUniformBuffersPerShaderStage",
           "maxUniformBufferBindingSize",
           "maxStorageBufferBindingSize",
@@ -483,6 +486,9 @@ class GPUTextureUsage {
   static get RENDER_ATTACHMENT() {
     return 0x10;
   }
+  static get TRANSIENT_ATTACHMENT() {
+    return 0x20;
+  }
 }
 
 const GPUTextureViewPrototype = GPUTextureView.prototype;
@@ -596,7 +602,8 @@ ObjectDefineProperty(GPUShaderModulePrototype, privateCustomInspect, {
   },
 });
 
-ObjectDefineProperty(GPUCompilationInfo, privateCustomInspect, {
+const GPUCompilationInfoPrototype = GPUCompilationInfo.prototype;
+ObjectDefineProperty(GPUCompilationInfoPrototype, privateCustomInspect, {
   __proto__: null,
   value(inspect, inspectOptions) {
     return inspect(
@@ -614,9 +621,9 @@ ObjectDefineProperty(GPUCompilationInfo, privateCustomInspect, {
     );
   },
 });
-const GPUCompilationInfoPrototype = GPUCompilationInfo.prototype;
 
-ObjectDefineProperty(GPUCompilationMessage, privateCustomInspect, {
+const GPUCompilationMessagePrototype = GPUCompilationMessage.prototype;
+ObjectDefineProperty(GPUCompilationMessagePrototype, privateCustomInspect, {
   __proto__: null,
   value(inspect, inspectOptions) {
     return inspect(
@@ -629,8 +636,8 @@ ObjectDefineProperty(GPUCompilationMessage, privateCustomInspect, {
         keys: [
           "message",
           "type",
-          "line_num",
-          "line_pos",
+          "lineNum",
+          "linePos",
           "offset",
           "length",
         ],
@@ -639,7 +646,6 @@ ObjectDefineProperty(GPUCompilationMessage, privateCustomInspect, {
     );
   },
 });
-const GPUCompilationMessagePrototype = GPUCompilationMessage.prototype;
 
 class GPUShaderStage {
   constructor() {

@@ -26,7 +26,7 @@ int dim_1d = NagaDimensions1D(image_1d);
 ```
 */
 
-use alloc::format;
+use alloc::{format, string::String};
 use core::fmt::Write;
 
 use super::{
@@ -56,13 +56,50 @@ pub(super) struct WrappedImageSample {
     pub(super) clamp_to_edge: bool,
 }
 
-#[derive(Clone, Copy, Debug, Hash, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) struct WrappedImageQuery {
-    pub(super) dim: crate::ImageDimension,
-    pub(super) arrayed: bool,
-    pub(super) class: crate::ImageClass,
-    pub(super) query: ImageQuery,
+mod wiq {
+    use super::ImageQuery;
+
+    /// A wrapped function that performs an image query.
+    ///
+    /// We rely on HLSL's overloading support, i.e., we expect there to be cases where two
+    /// different `WrappedImageQuery`s have the same function name and differ elsewhere in
+    /// the signature, typically in what `write_image_type` produces. Fields that affect
+    /// neither the name nor the signature of the function must be normalized away in
+    /// `WrappedImageQuery::new` so that `WrappedImageQuery` works correctly as a map key in
+    /// [`crate::back::hlsl::Wrapped`].
+    #[derive(Clone, Copy, Debug, Hash, Eq, Ord, PartialEq, PartialOrd)]
+    pub(in crate::back::hlsl) struct WrappedImageQuery {
+        pub dim: crate::ImageDimension,
+        pub arrayed: bool,
+        pub class: crate::ImageClass,
+        pub query: ImageQuery,
+        _private: (),
+    }
+
+    impl WrappedImageQuery {
+        pub fn new(
+            dim: crate::ImageDimension,
+            arrayed: bool,
+            mut class: crate::ImageClass,
+            query: crate::ImageQuery,
+        ) -> Self {
+            // Normalize away the storage access mode, which does not affect image query
+            // functions. See docs on [`WrappedImageQuery`].
+            if let crate::ImageClass::Storage { ref mut access, .. } = class {
+                *access = crate::StorageAccess::LOAD;
+            }
+
+            Self {
+                dim,
+                arrayed,
+                class,
+                query: query.into(),
+                _private: (),
+            }
+        }
+    }
 }
+pub(in crate::back::hlsl) use wiq::WrappedImageQuery;
 
 #[derive(Clone, Copy, Debug, Hash, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct WrappedConstructor {
@@ -78,6 +115,7 @@ pub(super) struct WrappedStructMatrixAccess {
 #[derive(Clone, Copy, Debug, Hash, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct WrappedMatCx2 {
     pub(super) columns: crate::VectorSize,
+    pub(super) width: u8,
 }
 
 #[derive(Clone, Copy, Debug, Hash, Eq, Ord, PartialEq, PartialOrd)]
@@ -116,6 +154,39 @@ pub(super) struct WrappedCast {
     pub(super) vector_size: Option<crate::VectorSize>,
     pub(super) src_scalar: crate::Scalar,
     pub(super) dst_scalar: crate::Scalar,
+}
+
+/// A function that bitcasts between scalar or vector types of different shapes,
+/// such as `half2` and `uint`.
+#[derive(Clone, Copy, Debug, Hash, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct WrappedBitcast {
+    pub(super) src: (Option<crate::VectorSize>, crate::Scalar),
+    pub(super) dst: (Option<crate::VectorSize>, crate::Scalar),
+}
+
+impl WrappedBitcast {
+    /// Return the wrapped bitcast needed to implement a bitcast from `src_ty` to `dst_ty`,
+    /// or `None` if the bitcast can be written inline.
+    pub(super) fn new(src_ty: &crate::TypeInner, dst_ty: &crate::TypeInner) -> Option<Self> {
+        let src = src_ty.vector_size_and_scalar()?;
+        let dst = dst_ty.vector_size_and_scalar()?;
+        (src.0 != dst.0 || src.1.width != dst.1.width).then_some(Self { src, dst })
+    }
+
+    pub(super) fn function_name(&self) -> Result<String, super::Error> {
+        let type_name = |(size, scalar): (Option<crate::VectorSize>, crate::Scalar)| {
+            Ok::<_, super::Error>(format!(
+                "{}{}",
+                scalar.to_hlsl_str()?,
+                size.map(crate::common::vector_size_str).unwrap_or("")
+            ))
+        };
+        Ok(format!(
+            "naga_bitcast_{}_to_{}",
+            type_name(self.src)?,
+            type_name(self.dst)?
+        ))
+    }
 }
 
 /// HLSL backend requires its own `ImageQuery` enum.
@@ -560,6 +631,10 @@ impl<W: Write> super::Writer<'_, W> {
         Ok(())
     }
 
+    /// Write the name of an image query wrapped function.
+    ///
+    /// See [`WrappedImageQuery`] for important considerations about uniqueness
+    /// of these functions.
     pub(super) fn write_wrapped_image_query_function_name(
         &mut self,
         query: WrappedImageQuery,
@@ -589,7 +664,12 @@ impl<W: Write> super::Writer<'_, W> {
 
     /// Helper function that write wrapped function for `Expression::ImageQuery`
     ///
-    /// <https://docs.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-to-getdimensions>
+    /// See [`WrappedImageQuery`] for important considerations about uniqueness
+    /// of these functions.
+    ///
+    /// References:
+    ///
+    /// - <https://docs.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-to-getdimensions>
     pub(super) fn write_wrapped_image_query_function(
         &mut self,
         module: &crate::Module,
@@ -666,7 +746,8 @@ impl<W: Write> super::Writer<'_, W> {
 
                 // GetDimensions Overloaded Methods
                 // https://docs.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-to-getdimensions#overloaded-methods
-                let (ret_swizzle, number_of_params) = match wiq.query {
+                // We rely on the validator to reject invalid queries.
+                let (ret_swizzle, number_of_out_params) = match wiq.query {
                     ImageQuery::Size | ImageQuery::SizeLevel => {
                         let ret = match wiq.dim {
                             IDim::D1 => "x",
@@ -676,13 +757,22 @@ impl<W: Write> super::Writer<'_, W> {
                         };
                         (ret, ret.len() + array_coords + extra_coords)
                     }
-                    ImageQuery::NumLevels | ImageQuery::NumSamples | ImageQuery::NumLayers => {
-                        if wiq.arrayed || wiq.dim == IDim::D3 {
-                            ("w", 4)
-                        } else {
-                            ("z", 3)
+                    ImageQuery::NumLevels | ImageQuery::NumSamples => {
+                        // We want `NumberOfLevels` or `Samples`
+                        match wiq.dim {
+                            IDim::D1 => ("y", 2),
+                            IDim::D3 => ("w", 4),
+                            IDim::D2 | IDim::Cube => {
+                                if wiq.arrayed {
+                                    ("w", 4)
+                                } else {
+                                    ("z", 3)
+                                }
+                            }
                         }
                     }
+                    // We want `Elements`
+                    ImageQuery::NumLayers => ("z", 3 + extra_coords),
                 };
 
                 // Write `GetDimensions` function.
@@ -703,7 +793,7 @@ impl<W: Write> super::Writer<'_, W> {
                     },
                 }
 
-                for component in COMPONENTS[..number_of_params - 1].iter() {
+                for component in COMPONENTS[..number_of_out_params - 1].iter() {
                     write!(self.out, "{RETURN_VARIABLE_NAME}.{component}, ")?;
                 }
 
@@ -712,7 +802,7 @@ impl<W: Write> super::Writer<'_, W> {
                     self.out,
                     "{}.{}",
                     RETURN_VARIABLE_NAME,
-                    COMPONENTS[number_of_params - 1]
+                    COMPONENTS[number_of_out_params - 1]
                 )?;
 
                 writeln!(self.out, ");")?;
@@ -728,6 +818,37 @@ impl<W: Write> super::Writer<'_, W> {
                 // Write extra new line
                 writeln!(self.out)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Writes the [`WrappedConstructor`] functions needed to build a value of type `ty`
+    /// out of its members, if they have not been written yet.
+    ///
+    /// This covers `ty` itself and all of the structs and arrays nested within it.
+    /// It is used to assemble structs from [`Storage`] loads and from immediates.
+    ///
+    /// [`Storage`]: crate::AddressSpace::Storage
+    pub(super) fn write_wrapped_constructors_for_type(
+        &mut self,
+        module: &crate::Module,
+        ty: Handle<crate::Type>,
+    ) -> BackendResult {
+        match module.types[ty].inner {
+            crate::TypeInner::Struct { ref members, .. } => {
+                for member in members {
+                    self.write_wrapped_constructors_for_type(module, member.ty)?;
+                }
+            }
+            crate::TypeInner::Array { base, .. } => {
+                self.write_wrapped_constructors_for_type(module, base)?;
+            }
+            _ => return Ok(()),
+        }
+
+        let constructor = WrappedConstructor { ty };
+        if self.wrapped.insert(WrappedType::Constructor(constructor)) {
+            self.write_wrapped_constructor_function(module, constructor)?;
         }
         Ok(())
     }
@@ -838,13 +959,17 @@ impl<W: Write> super::Writer<'_, W> {
                             if let Some(super::writer::MatrixType {
                                 columns,
                                 rows: crate::VectorSize::Bi,
-                                width: 4,
+                                width,
                             }) = super::writer::get_inner_matrix_data(module, member.ty)
                             {
                                 write!(
                                     self.out,
-                                    "{}{}.{} = (__mat{}x2",
-                                    INDENT, RETURN_VARIABLE_NAME, field_name, columns as u8
+                                    "{}{}.{} = (__mat{}x2_f{}",
+                                    INDENT,
+                                    RETURN_VARIABLE_NAME,
+                                    field_name,
+                                    columns as u8,
+                                    width * 8
                                 )?;
                                 if let crate::TypeInner::Array { base, size, .. } = *other {
                                     self.write_array_size(module, base, size)?;
@@ -1307,12 +1432,10 @@ impl<W: Write> super::Writer<'_, W> {
                         crate::TypeInner::Image {
                             class: crate::ImageClass::Storage { format, .. },
                             ..
-                        } => {
-                            if format.single_component() {
-                                let scalar: crate::Scalar = format.into();
-                                if self.wrapped.insert(WrappedType::ImageLoadScalar(scalar)) {
-                                    self.write_loaded_scalar_to_storage_loaded_value(scalar)?;
-                                }
+                        } if format.single_component() => {
+                            let scalar: crate::Scalar = format.into();
+                            if self.wrapped.insert(WrappedType::ImageLoadScalar(scalar)) {
+                                self.write_loaded_scalar_to_storage_loaded_value(scalar)?;
                             }
                         }
                         _ => {}
@@ -1630,6 +1753,7 @@ impl<W: Write> super::Writer<'_, W> {
                         match scalar.kind {
                             ScalarKind::Sint => {
                                 let min_val = match scalar.width {
+                                    2 => crate::Literal::I16(i16::MIN),
                                     4 => crate::Literal::I32(i32::MIN),
                                     8 => crate::Literal::I64(i64::MIN),
                                     _ => {
@@ -1694,6 +1818,7 @@ impl<W: Write> super::Writer<'_, W> {
                         match scalar.kind {
                             ScalarKind::Sint => {
                                 let min_val = match scalar.width {
+                                    2 => crate::Literal::I16(i16::MIN),
                                     4 => crate::Literal::I32(i32::MIN),
                                     8 => crate::Literal::I64(i64::MIN),
                                     _ => {
@@ -1742,8 +1867,7 @@ impl<W: Write> super::Writer<'_, W> {
         for (_, expression) in func_ctx.expressions.iter() {
             if let crate::Expression::As {
                 expr,
-                kind,
-                convert: Some(width),
+                target: dst_scalar,
             } = *expression
             {
                 // Avoid undefined behaviour when casting from a float to integer
@@ -1760,7 +1884,6 @@ impl<W: Write> super::Writer<'_, W> {
                 let Some((vector_size, src_scalar)) = src_ty.vector_size_and_scalar() else {
                     continue;
                 };
-                let dst_scalar = crate::Scalar { kind, width };
                 if src_scalar.kind != ScalarKind::Float
                     || (dst_scalar.kind != ScalarKind::Sint && dst_scalar.kind != ScalarKind::Uint)
                 {
@@ -1825,6 +1948,99 @@ impl<W: Write> super::Writer<'_, W> {
         Ok(())
     }
 
+    /// Write the functions for `Bitcast` expressions that change the number of
+    /// components, which HLSL has no intrinsics for.
+    fn write_wrapped_bitcast_functions(
+        &mut self,
+        module: &crate::Module,
+        func_ctx: &FunctionCtx,
+    ) -> BackendResult {
+        use crate::ScalarKind as Sk;
+
+        for (_, expression) in func_ctx.expressions.iter() {
+            let crate::Expression::Bitcast { expr, ty } = *expression else {
+                continue;
+            };
+            let src_ty = func_ctx.resolve_type(expr, &module.types);
+            let dst_ty = &module.types[ty].inner;
+            let Some(wrapped) = WrappedBitcast::new(src_ty, dst_ty) else {
+                continue;
+            };
+            if !self.wrapped.insert(WrappedType::Bitcast(wrapped)) {
+                continue;
+            }
+
+            let fun_name = wrapped.function_name()?;
+            self.write_value_type(module, dst_ty)?;
+            write!(self.out, " {fun_name}(")?;
+            self.write_value_type(module, src_ty)?;
+            writeln!(self.out, " value) {{")?;
+            let level = crate::back::Level(1);
+
+            match (wrapped.src, wrapped.dst) {
+                // Pack the bits of two or four halves into one or two words.
+                ((Some(src_size), crate::Scalar::F16), (dst_size, dst)) if dst.width == 4 => {
+                    writeln!(
+                        self.out,
+                        "{level}uint16_t{} bits = asuint16(value);",
+                        src_size as u8
+                    )?;
+                    let word =
+                        |lo: &str, hi: &str| format!("(uint(bits.{lo}) | (uint(bits.{hi}) << 16))");
+                    let packed = if dst_size.is_none() {
+                        word("x", "y")
+                    } else {
+                        format!("uint2({}, {})", word("x", "y"), word("z", "w"))
+                    };
+                    if dst.kind == Sk::Uint {
+                        writeln!(self.out, "{level}return {packed};")?;
+                    } else {
+                        writeln!(
+                            self.out,
+                            "{level}return {}({packed});",
+                            dst.kind.to_hlsl_cast()
+                        )?;
+                    }
+                }
+                // Unpack one or two words into two or four halves.
+                ((src_size, src), (Some(dst_size), crate::Scalar::F16)) if src.width == 4 => {
+                    let (bits_ty, words) = match src_size {
+                        None => ("uint", &[""][..]),
+                        Some(_) => ("uint2", &[".x", ".y"][..]),
+                    };
+                    if src.kind == Sk::Uint {
+                        writeln!(self.out, "{level}{bits_ty} bits = value;")?;
+                    } else {
+                        writeln!(self.out, "{level}{bits_ty} bits = asuint(value);")?;
+                    }
+                    write!(
+                        self.out,
+                        "{level}return asfloat16(uint16_t{}(",
+                        dst_size as u8
+                    )?;
+                    for (i, word) in words.iter().enumerate() {
+                        if i != 0 {
+                            write!(self.out, ", ")?;
+                        }
+                        write!(
+                            self.out,
+                            "uint16_t(bits{word} & 0xFFFFu), uint16_t(bits{word} >> 16)"
+                        )?;
+                    }
+                    writeln!(self.out, "));")?;
+                }
+                _ => {
+                    return Err(super::Error::Unimplemented(format!(
+                        "bitcast from {src_ty:?} to {dst_ty:?}"
+                    )))
+                }
+            }
+            writeln!(self.out, "}}")?;
+            writeln!(self.out)?;
+        }
+        Ok(())
+    }
+
     /// Helper function that writes various wrapped functions
     pub(super) fn write_wrapped_functions(
         &mut self,
@@ -1837,6 +2053,7 @@ impl<W: Write> super::Writer<'_, W> {
         self.write_wrapped_expression_functions(module, func_ctx.expressions, Some(func_ctx))?;
         self.write_wrapped_zero_value_functions(module, func_ctx.expressions)?;
         self.write_wrapped_cast_functions(module, func_ctx)?;
+        self.write_wrapped_bitcast_functions(module, func_ctx)?;
 
         for (handle, _) in func_ctx.expressions.iter() {
             match func_ctx.expressions[handle] {
@@ -1901,12 +2118,7 @@ impl<W: Write> super::Writer<'_, W> {
                             dim,
                             arrayed,
                             class,
-                        } => WrappedImageQuery {
-                            dim,
-                            arrayed,
-                            class,
-                            query: query.into(),
-                        },
+                        } => WrappedImageQuery::new(dim, arrayed, class, query),
                         _ => unreachable!("we only query images"),
                     };
 
@@ -1923,40 +2135,8 @@ impl<W: Write> super::Writer<'_, W> {
 
                     if let Some(crate::AddressSpace::Storage { .. }) = pointer_space {
                         if let Some(ty) = func_ctx.info[handle].ty.handle() {
-                            write_wrapped_constructor(self, ty, module)?;
+                            self.write_wrapped_constructors_for_type(module, ty)?;
                         }
-                    }
-
-                    fn write_wrapped_constructor<W: Write>(
-                        writer: &mut super::Writer<'_, W>,
-                        ty: Handle<crate::Type>,
-                        module: &crate::Module,
-                    ) -> BackendResult {
-                        match module.types[ty].inner {
-                            crate::TypeInner::Struct { ref members, .. } => {
-                                for member in members {
-                                    write_wrapped_constructor(writer, member.ty, module)?;
-                                }
-
-                                let constructor = WrappedConstructor { ty };
-                                if writer.wrapped.insert(WrappedType::Constructor(constructor)) {
-                                    writer
-                                        .write_wrapped_constructor_function(module, constructor)?;
-                                }
-                            }
-                            crate::TypeInner::Array { base, .. } => {
-                                write_wrapped_constructor(writer, base, module)?;
-
-                                let constructor = WrappedConstructor { ty };
-                                if writer.wrapped.insert(WrappedType::Constructor(constructor)) {
-                                    writer
-                                        .write_wrapped_constructor_function(module, constructor)?;
-                                }
-                            }
-                            _ => {}
-                        };
-
-                        Ok(())
                     }
                 }
                 // We treat matrices of the form `matCx2` as a sequence of C `vec2`s
@@ -2139,35 +2319,42 @@ impl<W: Write> super::Writer<'_, W> {
 
     pub(super) fn write_mat_cx2_typedef_and_functions(
         &mut self,
-        WrappedMatCx2 { columns }: WrappedMatCx2,
+        WrappedMatCx2 { columns, width }: WrappedMatCx2,
     ) -> BackendResult {
         use crate::back::INDENT;
+
+        let bit_width = width * 8;
+        let type_name = crate::Scalar {
+            kind: ScalarKind::Float,
+            width,
+        }
+        .to_hlsl_str()?;
 
         // typedef
         write!(self.out, "typedef struct {{ ")?;
         for i in 0..columns as u8 {
-            write!(self.out, "float2 _{i}; ")?;
+            write!(self.out, "{type_name}2 _{i}; ")?;
         }
-        writeln!(self.out, "}} __mat{}x2;", columns as u8)?;
+        writeln!(self.out, "}} __mat{}x2_f{bit_width};", columns as u8)?;
 
         // __get_col_of_mat
         writeln!(
             self.out,
-            "float2 __get_col_of_mat{}x2(__mat{}x2 mat, uint idx) {{",
+            "{type_name}2 __get_col_of_mat{}x2_f{bit_width}(__mat{}x2_f{bit_width} mat, uint idx) {{",
             columns as u8, columns as u8
         )?;
         writeln!(self.out, "{INDENT}switch(idx) {{")?;
         for i in 0..columns as u8 {
             writeln!(self.out, "{INDENT}case {i}: {{ return mat._{i}; }}")?;
         }
-        writeln!(self.out, "{INDENT}default: {{ return (float2)0; }}")?;
+        writeln!(self.out, "{INDENT}default: {{ return ({type_name}2)0; }}")?;
         writeln!(self.out, "{INDENT}}}")?;
         writeln!(self.out, "}}")?;
 
         // __set_col_of_mat
         writeln!(
             self.out,
-            "void __set_col_of_mat{}x2(__mat{}x2 mat, uint idx, float2 value) {{",
+            "void __set_col_of_mat{}x2_f{bit_width}(__mat{}x2_f{bit_width} mat, uint idx, {type_name}2 value) {{",
             columns as u8, columns as u8
         )?;
         writeln!(self.out, "{INDENT}switch(idx) {{")?;
@@ -2180,7 +2367,7 @@ impl<W: Write> super::Writer<'_, W> {
         // __set_el_of_mat
         writeln!(
             self.out,
-            "void __set_el_of_mat{}x2(__mat{}x2 mat, uint idx, uint vec_idx, float value) {{",
+            "void __set_el_of_mat{}x2_f{bit_width}(__mat{}x2_f{bit_width} mat, uint idx, uint vec_idx, {type_name} value) {{",
             columns as u8, columns as u8
         )?;
         writeln!(self.out, "{INDENT}switch(idx) {{")?;
@@ -2209,10 +2396,10 @@ impl<W: Write> super::Writer<'_, W> {
                 if let Some(super::writer::MatrixType {
                     columns,
                     rows: crate::VectorSize::Bi,
-                    width: 4,
+                    width,
                 }) = super::writer::get_inner_matrix_data(module, global.ty)
                 {
-                    let entry = WrappedMatCx2 { columns };
+                    let entry = WrappedMatCx2 { columns, width };
                     if self.wrapped.insert(WrappedType::MatCx2(entry)) {
                         self.write_mat_cx2_typedef_and_functions(entry)?;
                     }
@@ -2227,10 +2414,10 @@ impl<W: Write> super::Writer<'_, W> {
                         if let Some(super::writer::MatrixType {
                             columns,
                             rows: crate::VectorSize::Bi,
-                            width: 4,
+                            width,
                         }) = super::writer::get_inner_matrix_data(module, member.ty)
                         {
-                            let entry = WrappedMatCx2 { columns };
+                            let entry = WrappedMatCx2 { columns, width };
                             if self.wrapped.insert(WrappedType::MatCx2(entry)) {
                                 self.write_mat_cx2_typedef_and_functions(entry)?;
                             }
@@ -2265,7 +2452,7 @@ impl<W: Write> super::Writer<'_, W> {
     ///
     /// ```text
     /// tests\out\hlsl\access.hlsl:183:41: error: cannot compile this l-value expression yet
-    ///     t_1.am = (__mat4x2[2])((float4x2[2])0);
+    ///     t_1.am = (__mat4x2_f32[2])((float4x2[2])0);
     ///                                         ^
     /// ```
     fn write_wrapped_zero_value_function(

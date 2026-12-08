@@ -8,9 +8,18 @@ use wgt::{WasmNotSend, WasmNotSendSync};
 use crate::dispatch;
 use crate::{Buffer, Label};
 
+pub use wgt::AccelerationStructureInstanceFlags;
+
 /// Descriptor for the size defining attributes of a triangle geometry, for a bottom level acceleration structure.
 pub type BlasTriangleGeometrySizeDescriptor = wgt::BlasTriangleGeometrySizeDescriptor;
 static_assertions::assert_impl_all!(BlasTriangleGeometrySizeDescriptor: Send, Sync);
+
+/// Descriptor for the size defining attributes of an AABB geometry group in a bottom level acceleration structure.
+pub type BlasAABBGeometrySizeDescriptor = wgt::BlasAABBGeometrySizeDescriptor;
+static_assertions::assert_impl_all!(BlasAABBGeometrySizeDescriptor: Send, Sync);
+
+/// Minimum stride for AABB geometry (24 bytes: two `vec3<f32>`).
+pub use wgt::AABB_GEOMETRY_MIN_STRIDE;
 
 /// Descriptor for the size defining attributes, for a bottom level acceleration structure.
 pub type BlasGeometrySizeDescriptors = wgt::BlasGeometrySizeDescriptors;
@@ -58,26 +67,73 @@ pub struct TlasInstance {
     /// Mask for the instance used inside the shader to filter instances.
     /// Reports hit only if `(shader_cull_mask & tlas_instance.mask) != 0u`.
     pub mask: u8,
+    /// Intersection group index into a ray tracing pipeline. Must be less than the number of intersection groups in any ray tracing
+    /// pipeline a tlas built with this is used for. This can be read in ray queries. If this field is non-zero,
+    /// [`Features::EXPERIMENTAL_RAY_TRACING_PIPELINES`] must be enabled. This must only use the lower 24 bits, if any bits are
+    /// outside that range (byte 4 does not equal 0) the TlasInstance becomes invalid and generates a validation error when built.
+    ///
+    /// [`Features::EXPERIMENTAL_RAY_TRACING_PIPELINES`]: wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES
+    pub intersection_index: u32,
+    /// The flags on the instance. If both [AccelerationStructureInstanceFlags::FORCE_OPAQUE] and
+    /// [AccelerationStructureInstanceFlags::FORCE_NO_OPAQUE] are both specified the `TlasInstance` becomes invalid.
+    pub flags: AccelerationStructureInstanceFlags,
 }
 
 impl TlasInstance {
+    /// Constructs a new TlasInstance from a [Blas]. Every other field
+    /// is set in a way that will mean the objects within the [Blas]
+    /// appear in their default positions.
+    pub fn from_blas_untransformed(blas: &Blas) -> Self {
+        // transform (an affine matrix with zero offset and an identity 3x3)
+        // 1.0, 0.0, 0.0, 0.0
+        // 0.0, 1.0, 0.0, 0.0
+        // 0.0, 0.0, 1.0, 0.0
+        Self::from_blas_transformed(
+            blas,
+            [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        )
+    }
+    /// Constructs a new TlasInstance from a [Blas]. Every other field
+    /// is set in a way that will mean the objects within the [Blas]
+    /// appear in their positions transformed by `transform`.
+    pub fn from_blas_transformed(blas: &Blas, transform: [f32; 12]) -> Self {
+        Self::new(
+            blas,
+            transform,
+            0,
+            0xff,
+            0,
+            AccelerationStructureInstanceFlags::empty(),
+        )
+    }
     /// Construct TlasInstance.
     /// - blas: Reference to the bottom level acceleration structure
     /// - transform: Transform buffer offset in bytes (optional, required if transform buffer is present)
     /// - custom_data: Custom index for the instance used inside the shader (max 24 bits)
     /// - mask: Mask for the instance used inside the shader to filter instances
+    /// - intersection_index: Either an index into an intersection group in a ray tracing pipeline or data for ray queries
+    /// - flags: The flags for the instance.
     ///
     /// Note: while one of these contains a reference to a BLAS that BLAS will not be dropped,
     /// but it can still be destroyed. Destroying a BLAS that is referenced by one or more
     /// TlasInstance(s) will immediately make them invalid. If one or more of those invalid
     /// TlasInstances is inside a TlasPackage that is attempted to be built, the build will
     /// generate a validation error.
-    pub fn new(blas: &Blas, transform: [f32; 12], custom_data: u32, mask: u8) -> Self {
+    pub fn new(
+        blas: &Blas,
+        transform: [f32; 12],
+        custom_data: u32,
+        mask: u8,
+        intersection_index: u32,
+        flags: AccelerationStructureInstanceFlags,
+    ) -> Self {
         Self {
             blas: blas.inner.clone(),
             transform,
             custom_data,
             mask,
+            intersection_index,
+            flags,
         }
     }
 
@@ -87,6 +143,13 @@ impl TlasInstance {
     /// guarantees of keeping a BLAS alive.
     pub fn set_blas(&mut self, blas: &Blas) {
         self.blas = blas.inner.clone();
+    }
+
+    /// Returns custom implementation of the BLAS referenced by this instance
+    /// (if the custom backend is active and the BLAS is internally of type T).
+    #[cfg(custom)]
+    pub fn blas_as_custom<T: crate::custom::BlasInterface>(&self) -> Option<&T> {
+        self.blas.as_custom()
     }
 }
 
@@ -116,14 +179,38 @@ pub struct BlasTriangleGeometry<'a> {
 }
 static_assertions::assert_impl_all!(BlasTriangleGeometry<'_>: WasmNotSendSync);
 
+/// Definition for an axis-aligned bounding box geometry group for a bottom level acceleration structure.
+///
+/// Buffer data must contain `size.primitive_count` primitives at `primitive_offset`, each `stride` bytes
+/// apart, with `stride` at least [`AABB_GEOMETRY_MIN_STRIDE`] and a multiple of 8.
+#[derive(Debug)]
+pub struct BlasAabbGeometry<'a> {
+    /// Sub descriptor for the size defining attributes of this geometry.
+    pub size: &'a BlasAABBGeometrySizeDescriptor,
+    /// Stride in bytes between consecutive AABB primitives in the buffer (at least
+    /// [`AABB_GEOMETRY_MIN_STRIDE`], and must be a multiple of 8).
+    pub stride: wgt::BufferAddress,
+    /// Buffer containing packed AABB primitives. Each primitive is a minimum corner
+    /// then a maximum corner, two consecutive `vec3<f32>` (24 bytes, the
+    /// [`AABB_GEOMETRY_MIN_STRIDE`]); consecutive primitives are `stride` bytes apart.
+    pub aabb_buffer: &'a Buffer,
+    /// Byte offset to the first AABB primitive (must be a multiple of 8).
+    pub primitive_offset: u32,
+}
+static_assertions::assert_impl_all!(BlasAabbGeometry<'_>: WasmNotSendSync);
+
 /// Contains the sets of geometry that go into a [Blas].
+#[derive(Debug)]
 pub enum BlasGeometries<'a> {
     /// Triangle geometry variant.
     TriangleGeometries(Vec<BlasTriangleGeometry<'a>>),
+    /// Procedural AABB geometry variant.
+    AabbGeometries(Vec<BlasAabbGeometry<'a>>),
 }
 static_assertions::assert_impl_all!(BlasGeometries<'_>: WasmNotSendSync);
 
 /// Builds the given sets of geometry into the given [Blas].
+#[derive(Debug)]
 pub struct BlasBuildEntry<'a> {
     /// Reference to the acceleration structure.
     pub blas: &'a Blas,
@@ -132,7 +219,6 @@ pub struct BlasBuildEntry<'a> {
 }
 static_assertions::assert_impl_all!(BlasBuildEntry<'_>: WasmNotSendSync);
 
-#[derive(Debug, Clone)]
 /// Bottom Level Acceleration Structure (BLAS).
 ///
 /// A BLAS is a device-specific raytracing acceleration structure that contains geometry data.
@@ -140,6 +226,7 @@ static_assertions::assert_impl_all!(BlasBuildEntry<'_>: WasmNotSendSync);
 /// These BLASes are combined with transform in a [TlasInstance] to create a [Tlas].
 ///
 /// [Tlas]: crate::Tlas
+#[derive(Debug, Clone)]
 pub struct Blas {
     pub(crate) handle: Option<u64>,
     pub(crate) inner: dispatch::DispatchBlas,
@@ -196,7 +283,7 @@ impl Blas {
         &mut self,
     ) -> Option<impl Deref<Target = A::AccelerationStructure> + WasmNotSendSync> {
         let blas = self.inner.as_core_opt()?;
-        unsafe { blas.context.blas_as_hal::<A>(blas) }
+        unsafe { blas.as_hal::<A>() }
     }
 
     #[cfg(custom)]
@@ -207,6 +294,7 @@ impl Blas {
 }
 
 /// Context version of [BlasTriangleGeometry].
+#[expect(missing_debug_implementations)]
 pub struct ContextBlasTriangleGeometry<'a> {
     #[expect(dead_code)]
     pub(crate) size: &'a BlasTriangleGeometrySizeDescriptor,
@@ -227,12 +315,29 @@ pub struct ContextBlasTriangleGeometry<'a> {
 }
 
 /// Context version of [BlasGeometries].
+#[expect(missing_debug_implementations)]
 pub enum ContextBlasGeometries<'a> {
     /// Triangle geometries.
     TriangleGeometries(Box<dyn Iterator<Item = ContextBlasTriangleGeometry<'a>> + 'a>),
+    /// AABB geometries.
+    AabbGeometries(Box<dyn Iterator<Item = ContextBlasAabbGeometry<'a>> + 'a>),
+}
+
+/// Context version of [BlasAabbGeometry].
+#[expect(missing_debug_implementations)]
+pub struct ContextBlasAabbGeometry<'a> {
+    #[expect(dead_code)]
+    pub(crate) size: &'a BlasAABBGeometrySizeDescriptor,
+    #[expect(dead_code)]
+    pub(crate) stride: wgt::BufferAddress,
+    #[expect(dead_code)]
+    pub(crate) aabb_buffer: &'a dispatch::DispatchBuffer,
+    #[expect(dead_code)]
+    pub(crate) primitive_offset: u32,
 }
 
 /// Context version see [BlasBuildEntry].
+#[expect(missing_debug_implementations)]
 pub struct ContextBlasBuildEntry<'a> {
     #[expect(dead_code)]
     pub(crate) blas: &'a dispatch::DispatchBlas,

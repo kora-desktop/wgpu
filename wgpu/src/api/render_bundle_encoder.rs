@@ -58,7 +58,7 @@ impl<'a> RenderBundleEncoder<'a> {
             #[cfg(webgpu)]
             dispatch::DispatchRenderBundleEncoder::WebGPU(b) => b.finish(desc),
             #[cfg(custom)]
-            dispatch::DispatchRenderBundleEncoder::Custom(_) => unimplemented!(),
+            dispatch::DispatchRenderBundleEncoder::Custom(b) => b.finish_boxed(desc),
         };
 
         RenderBundle { inner: bundle }
@@ -80,7 +80,7 @@ impl<'a> RenderBundleEncoder<'a> {
     /// Sets the active render pipeline.
     ///
     /// Subsequent draw calls will exhibit the behavior defined by `pipeline`.
-    pub fn set_pipeline(&mut self, pipeline: &'a RenderPipeline) {
+    pub fn set_pipeline(&mut self, pipeline: &RenderPipeline) {
         self.inner.set_pipeline(&pipeline.inner);
     }
 
@@ -88,7 +88,11 @@ impl<'a> RenderBundleEncoder<'a> {
     ///
     /// Subsequent calls to [`draw_indexed`](RenderBundleEncoder::draw_indexed) on this [`RenderBundleEncoder`] will
     /// use `buffer` as the source index buffer.
-    pub fn set_index_buffer(&mut self, buffer_slice: BufferSlice<'a>, index_format: IndexFormat) {
+    ///
+    /// # Panics
+    ///
+    /// - If the buffer slice length is 0.
+    pub fn set_index_buffer(&mut self, buffer_slice: BufferSlice<'_>, index_format: IndexFormat) {
         self.inner.set_index_buffer(
             &buffer_slice.buffer.inner,
             index_format,
@@ -107,13 +111,42 @@ impl<'a> RenderBundleEncoder<'a> {
     ///
     /// [`draw`]: RenderBundleEncoder::draw
     /// [`draw_indexed`]: RenderBundleEncoder::draw_indexed
-    pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: BufferSlice<'a>) {
-        self.inner.set_vertex_buffer(
-            slot,
-            &buffer_slice.buffer.inner,
-            buffer_slice.offset,
-            Some(buffer_slice.size),
-        );
+    ///
+    /// # Panics
+    ///
+    /// - If the buffer slice length is 0.
+    pub fn set_vertex_buffer<'b, B>(&mut self, slot: u32, buffer_slice: B)
+    where
+        Option<BufferSlice<'b>>: From<B>,
+    {
+        let buffer_slice: Option<BufferSlice<'b>> = buffer_slice.into();
+        if let Some(buffer_slice) = buffer_slice {
+            self.inner.set_vertex_buffer(
+                slot,
+                Some(&buffer_slice.buffer.inner),
+                buffer_slice.offset,
+                Some(buffer_slice.size),
+            );
+        } else {
+            self.inner.set_vertex_buffer(slot, None, 0, None);
+        }
+    }
+
+    /// Inserts a debug marker into the recorded commands.
+    pub fn insert_debug_marker(&mut self, label: &str) {
+        self.inner.insert_debug_marker(label);
+    }
+
+    /// Begins a debug group for the recorded commands.
+    ///
+    /// All debug groups must be popped before calling [`Self::finish`].
+    pub fn push_debug_group(&mut self, label: &str) {
+        self.inner.push_debug_group(label);
+    }
+
+    /// Ends the most recently pushed debug group.
+    pub fn pop_debug_group(&mut self) {
+        self.inner.pop_debug_group();
     }
 
     /// Draws primitives from the active vertex buffer(s).
@@ -168,7 +201,7 @@ impl<'a> RenderBundleEncoder<'a> {
     /// The active vertex buffers can be set with [`RenderBundleEncoder::set_vertex_buffer`].
     ///
     /// The structure expected in `indirect_buffer` must conform to [`DrawIndirectArgs`](crate::util::DrawIndirectArgs).
-    pub fn draw_indirect(&mut self, indirect_buffer: &'a Buffer, indirect_offset: BufferAddress) {
+    pub fn draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) {
         self.inner
             .draw_indirect(&indirect_buffer.inner, indirect_offset);
     }
@@ -182,7 +215,7 @@ impl<'a> RenderBundleEncoder<'a> {
     /// The structure expected in `indirect_buffer` must conform to [`DrawIndexedIndirectArgs`](crate::util::DrawIndexedIndirectArgs).
     pub fn draw_indexed_indirect(
         &mut self,
-        indirect_buffer: &'a Buffer,
+        indirect_buffer: &Buffer,
         indirect_offset: BufferAddress,
     ) {
         self.inner

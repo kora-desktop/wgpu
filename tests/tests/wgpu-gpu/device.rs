@@ -1,7 +1,9 @@
 use std::sync::atomic::AtomicBool;
 
+use wgpu::InstanceFlags;
 use wgpu_test::{
-    gpu_test, FailureCase, GpuTestConfiguration, GpuTestInitializer, TestParameters, TestingContext,
+    apply, gpu_test, FailureCase, GpuTestConfiguration, GpuTestInitializer, TestParameters,
+    TestingContext,
 };
 
 pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
@@ -12,19 +14,16 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
         DIFFERENT_BGL_ORDER_BW_SHADER_AND_API,
         DEVICE_DESTROY_THEN_BUFFER_CLEANUP,
         DEVICE_AND_QUEUE_HAVE_DIFFERENT_IDS,
+        REQUEST_DEVICE_ERROR_MESSAGE_NATIVE,
     ]);
 
-    #[cfg(not(all(target_arch = "wasm32", not(target_os = "emscripten"))))]
+    #[cfg(not(wasm_test))]
     {
-        vec.extend([
-            DEVICE_LIFETIME_CHECK,
-            MULTIPLE_DEVICES,
-            REQUEST_DEVICE_ERROR_MESSAGE_NATIVE,
-        ]);
+        vec.push(MULTIPLE_DEVICES);
     }
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static CROSS_DEVICE_BIND_GROUP_USAGE: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -54,35 +53,36 @@ static CROSS_DEVICE_BIND_GROUP_USAGE: GpuTestConfiguration = GpuTestConfiguratio
         ctx.async_poll(wgpu::PollType::Poll).await.unwrap();
     });
 
-#[cfg(not(all(target_arch = "wasm32", not(target_os = "emscripten"))))]
-#[gpu_test]
-static DEVICE_LIFETIME_CHECK: GpuTestConfiguration = GpuTestConfiguration::new()
-    .parameters(TestParameters::default().enable_noop())
+#[apply(gpu_test!)]
+static SINGLE_DEVICES: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(
+        TestParameters::default()
+            .instance_flags(InstanceFlags::STRICT_WEBGPU_COMPLIANCE)
+            .enable_noop(),
+    )
     .run_sync(|ctx| {
-        ctx.instance.poll_all(false);
-
-        let pre_report = ctx.instance.generate_report().unwrap();
-
-        let TestingContext {
-            instance,
-            device,
-            queue,
-            ..
-        } = ctx;
-
-        drop(queue);
-        drop(device);
-
-        let post_report = instance.generate_report().unwrap();
-
-        assert_ne!(
-            pre_report, post_report,
-            "Queue and Device has not been dropped as expected"
-        );
+        use pollster::FutureExt as _;
+        ctx.adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_webgl2_defaults(),
+                ..Default::default()
+            })
+            .block_on()
+            .expect("failed to create device");
+        assert!(ctx
+            .adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_webgl2_defaults(),
+                ..Default::default()
+            })
+            .block_on()
+            .is_err());
     });
 
-#[cfg(not(all(target_arch = "wasm32", not(target_os = "emscripten"))))]
-#[gpu_test]
+#[cfg(not(wasm_test))]
+#[apply(gpu_test!)]
 static MULTIPLE_DEVICES: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().enable_noop())
     .run_sync(|ctx| {
@@ -105,8 +105,7 @@ static MULTIPLE_DEVICES: GpuTestConfiguration = GpuTestConfiguration::new()
             .expect("failed to create device");
     });
 
-#[cfg(not(all(target_arch = "wasm32", not(target_os = "emscripten"))))]
-#[gpu_test]
+#[apply(gpu_test!)]
 static REQUEST_DEVICE_ERROR_MESSAGE_NATIVE: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters({
         let default = TestParameters::default();
@@ -128,14 +127,13 @@ static REQUEST_DEVICE_ERROR_MESSAGE_NATIVE: GpuTestConfiguration = GpuTestConfig
     .run_async(|_ctx| request_device_error_message());
 
 /// Check that `RequestDeviceError`s produced have some diagnostic information.
-///
-/// Note: this is a wasm *and* native test. On wasm it is run directly; on native, indirectly
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 async fn request_device_error_message() {
     // Not using initialize_test() because that doesn't let us catch the error
     // nor .await anything
     let (_instance, adapter, _surface_guard) =
-        wgpu_test::initialize_adapter(None, &TestParameters::default()).await;
+        wgpu_test::initialize_adapter(None, &TestParameters::default())
+            .await
+            .unwrap();
 
     let device_error = adapter
         .request_device(&wgpu::DeviceDescriptor {
@@ -172,7 +170,7 @@ async fn request_device_error_message() {
 
 // This is a test of device behavior after `device.destroy()`. Specifically, all operations
 // should turn into no-ops, per spec.
-#[gpu_test]
+#[apply(gpu_test!)]
 static DEVICE_DESTROY_THEN_MORE: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -198,6 +196,7 @@ static DEVICE_DESTROY_THEN_MORE: GpuTestConfiguration = GpuTestConfiguration::ne
             format: wgpu::TextureFormat::Rg8Uint,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target_view = texture_for_view.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -210,6 +209,7 @@ static DEVICE_DESTROY_THEN_MORE: GpuTestConfiguration = GpuTestConfiguration::ne
             format: wgpu::TextureFormat::Rg8Uint,
             usage: wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let texture_for_write = ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -221,6 +221,7 @@ static DEVICE_DESTROY_THEN_MORE: GpuTestConfiguration = GpuTestConfiguration::ne
             format: wgpu::TextureFormat::Rg8Uint,
             usage: wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         // Create some buffers.
@@ -312,6 +313,7 @@ static DEVICE_DESTROY_THEN_MORE: GpuTestConfiguration = GpuTestConfiguration::ne
             format: wgpu::TextureFormat::Rg8Uint,
             usage: wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         encoder_for_clear.clear_texture(
@@ -489,7 +491,7 @@ static DEVICE_DESTROY_THEN_MORE: GpuTestConfiguration = GpuTestConfiguration::ne
         buffer_for_unmap.unmap();
     });
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static DEVICE_DESTROY_THEN_LOST: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().enable_noop())
     .run_async(|ctx| async move {
@@ -524,7 +526,7 @@ static DEVICE_DESTROY_THEN_LOST: GpuTestConfiguration = GpuTestConfiguration::ne
         );
     });
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static DIFFERENT_BGL_ORDER_BW_SHADER_AND_API: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().enable_noop())
     .run_sync(|ctx| {
@@ -581,6 +583,7 @@ static DIFFERENT_BGL_ORDER_BW_SHADER_AND_API: GpuTestConfiguration = GpuTestConf
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let my_texture_view = my_texture.create_view(&wgpu::TextureViewDescriptor {
@@ -593,6 +596,7 @@ static DIFFERENT_BGL_ORDER_BW_SHADER_AND_API: GpuTestConfiguration = GpuTestConf
             mip_level_count: None,
             base_array_layer: 0,
             array_layer_count: None,
+            swizzle: wgpu::TextureComponentSwizzle::default(),
         });
 
         let my_sampler = ctx
@@ -651,7 +655,7 @@ static DIFFERENT_BGL_ORDER_BW_SHADER_AND_API: GpuTestConfiguration = GpuTestConf
         });
     });
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static DEVICE_DESTROY_THEN_BUFFER_CLEANUP: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().enable_noop())
     .run_sync(|ctx| {
@@ -681,6 +685,7 @@ static DEVICE_DESTROY_THEN_BUFFER_CLEANUP: GpuTestConfiguration = GpuTestConfigu
             format: wgpu::TextureFormat::Rg8Uint,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         // Destroy the device.
@@ -690,7 +695,7 @@ static DEVICE_DESTROY_THEN_BUFFER_CLEANUP: GpuTestConfiguration = GpuTestConfigu
         ctx.instance.poll_all(true);
     });
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static DEVICE_AND_QUEUE_HAVE_DIFFERENT_IDS: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().enable_noop())
     .run_async(|ctx| async move {

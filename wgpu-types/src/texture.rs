@@ -1,6 +1,8 @@
 use core::ops::Range;
 
-use crate::{link_to_wgpu_docs, link_to_wgpu_item, Extent3d, Origin3d};
+use macro_rules_attribute::derive;
+
+use crate::{link_to_wgpu_docs, link_to_wgpu_item, ConstDefault, Extent3d, Origin3d};
 
 #[cfg(any(feature = "serde", test))]
 use serde::{Deserialize, Serialize};
@@ -36,7 +38,8 @@ pub enum TextureDimension {
 }
 
 /// Order in which texture data is laid out in memory.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, ConstDefault!, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum TextureDataOrder {
     /// The texture is laid out densely in memory as:
     ///
@@ -47,7 +50,7 @@ pub enum TextureDataOrder {
     /// ````
     ///
     /// This is the layout used by dds files.
-    #[default]
+    #[custom(default)]
     LayerMajor,
     /// The texture is laid out densely in memory as:
     ///
@@ -66,7 +69,7 @@ pub enum TextureDataOrder {
 /// Corresponds to [WebGPU `GPUTextureViewDimension`](
 /// https://gpuweb.github.io/gpuweb/#enumdef-gputextureviewdimension).
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Hash, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, ConstDefault!, Hash, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum TextureViewDimension {
     /// A one dimensional texture. `texture_1d` in WGSL and `texture1D` in GLSL.
@@ -74,7 +77,7 @@ pub enum TextureViewDimension {
     D1,
     /// A two dimensional texture. `texture_2d` in WGSL and `texture2D` in GLSL.
     #[cfg_attr(feature = "serde", serde(rename = "2d"))]
-    #[default]
+    #[custom(default)]
     D2,
     /// A two dimensional array texture. `texture_2d_array` in WGSL and `texture2DArray` in GLSL.
     #[cfg_attr(feature = "serde", serde(rename = "2d-array"))]
@@ -112,12 +115,16 @@ impl TextureViewDimension {
 ///
 #[doc = link_to_wgpu_item!(struct Texture)]
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Hash, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, ConstDefault!, Hash, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum TextureAspect {
-    /// Depth, Stencil, and Color.
-    #[default]
+    /// All applicable aspects
+    ///
+    /// For formats with a single aspect (including regular color formats), this means that
+    /// aspect. For combined depth+stencil formats, this means both the depth and stencil
+    /// aspects. For multi-planar formats, this means all planes.
+    #[custom(default)]
     All,
     /// Stencil.
     StencilOnly,
@@ -185,8 +192,18 @@ bitflags::bitflags! {
         const STORAGE_BINDING = 1 << 3;
         /// Allows a texture to be an output attachment of a render pass.
         ///
-        /// Consider adding [`TextureUsages::TRANSIENT`] if the contents are not reused.
+        /// Consider adding [`TextureUsages::TRANSIENT_ATTACHMENT`] if the contents are not reused.
         const RENDER_ATTACHMENT = 1 << 4;
+
+        /// Specifies the contents of this texture will not be used in another pass to potentially reduce memory usage and bandwidth.
+        ///
+        /// No-op on platforms on platforms that do not benefit from transient textures.
+        /// Generally mobile and Apple chips care about this.
+        ///
+        /// Incompatible with ALL other usages except [`TextureUsages::RENDER_ATTACHMENT`] and requires it.
+        ///
+        /// Requires [`LoadOp::Clear`] or [`LoadOp::DontCare`] (if it is available) and [`StoreOp::Discard`].
+        const TRANSIENT_ATTACHMENT = 1 << 5;
 
         //
         // ---- Restart Numbering for Native Features ---
@@ -195,15 +212,6 @@ bitflags::bitflags! {
         //
         /// Allows a texture to be used with image atomics. Requires [`Features::TEXTURE_ATOMIC`].
         const STORAGE_ATOMIC = 1 << 16;
-        /// Specifies the contents of this texture will not be used in another pass to potentially reduce memory usage and bandwidth.
-        ///
-        /// No-op on platforms on platforms that do not benefit from transient textures.
-        /// Generally mobile and Apple chips care about this.
-        ///
-        /// Incompatible with ALL other usages except [`TextureUsages::RENDER_ATTACHMENT`] and requires it.
-        ///
-        /// Requires [`StoreOp::Discard`].
-        const TRANSIENT = 1 << 17;
     }
 }
 
@@ -212,7 +220,7 @@ bitflags::bitflags! {
     #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
     #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
     #[cfg_attr(feature = "serde", serde(transparent))]
-    pub struct TextureUses: u16 {
+    pub struct TextureUses: u32 {
         /// The texture is in unknown state.
         const UNINITIALIZED = 1 << 0;
         /// Ready to present image to the surface.
@@ -227,36 +235,45 @@ bitflags::bitflags! {
         const RESOURCE = 1 << 4;
         /// The color target of a renderpass.
         const COLOR_TARGET = 1 << 5;
-        /// Read-only depth stencil usage.
-        const DEPTH_STENCIL_READ = 1 << 6;
-        /// Read-write depth stencil usage
-        const DEPTH_STENCIL_WRITE = 1 << 7;
+        /// Read-only depth usage.
+        const DEPTH_READ = 1 << 6;
+        /// Read-write depth usage
+        const DEPTH_WRITE = 1 << 7;
+        /// Read-only stencil usage.
+        const STENCIL_READ = 1 << 8;
+        /// Read-write stencil usage
+        const STENCIL_WRITE = 1 << 9;
         /// Read-only storage texture usage. Corresponds to a UAV in d3d, so is exclusive, despite being read only.
         /// cbindgen:ignore
-        const STORAGE_READ_ONLY = 1 << 8;
+        const STORAGE_READ_ONLY = 1 << 10;
         /// Write-only storage texture usage.
         /// cbindgen:ignore
-        const STORAGE_WRITE_ONLY = 1 << 9;
+        const STORAGE_WRITE_ONLY = 1 << 11;
         /// Read-write storage texture usage.
         /// cbindgen:ignore
-        const STORAGE_READ_WRITE = 1 << 10;
+        const STORAGE_READ_WRITE = 1 << 12;
         /// Image atomic enabled storage.
         /// cbindgen:ignore
-        const STORAGE_ATOMIC = 1 << 11;
+        const STORAGE_ATOMIC = 1 << 13;
         /// Transient texture that may not have any backing memory. Not a resource state stored in the trackers, only used for passing down usages to create_texture.
-        const TRANSIENT = 1 << 12;
+        const TRANSIENT = 1 << 14;
         /// The combination of states that a texture may be in _at the same time_.
         /// cbindgen:ignore
-        const INCLUSIVE = Self::COPY_SRC.bits() | Self::RESOURCE.bits() | Self::DEPTH_STENCIL_READ.bits() | Self::STORAGE_READ_ONLY.bits();
+        const INCLUSIVE = Self::COPY_SRC.bits() | Self::RESOURCE.bits() | Self::DEPTH_READ.bits()| Self::STENCIL_READ.bits() | Self::STORAGE_READ_ONLY.bits();
         /// The combination of states that a texture must exclusively be in.
         /// cbindgen:ignore
-        const EXCLUSIVE = Self::COPY_DST.bits() | Self::COLOR_TARGET.bits() | Self::DEPTH_STENCIL_WRITE.bits() | Self::STORAGE_WRITE_ONLY.bits() | Self::STORAGE_READ_WRITE.bits() | Self::STORAGE_ATOMIC.bits() | Self::PRESENT.bits();
+        const EXCLUSIVE = Self::COPY_DST.bits() | Self::COLOR_TARGET.bits() | Self::STORAGE_WRITE_ONLY.bits() | Self::STORAGE_READ_WRITE.bits() | Self::STORAGE_ATOMIC.bits() | Self::PRESENT.bits();
 
         /// Flag used by the wgpu-core texture tracker to say a texture is in different states for every sub-resource
-        const COMPLEX = 1 << 13;
+        const COMPLEX = 1 << 15;
         /// Flag used by the wgpu-core texture tracker to say that the tracker does not know the state of the sub-resource.
         /// This is different from UNINITIALIZED as that says the tracker does know, but the texture has not been initialized.
-        const UNKNOWN = 1 << 14;
+        const UNKNOWN = 1 << 16;
+
+        /// Flag used by texture tracker to say the read-only depth aspect of texture is sampled.
+        const DEPTH_SAMPLED = 1 << 17;
+        /// Flag used by texture tracker to say the read-only stencil aspect of texture is sampled.
+        const STENCIL_SAMPLED = 1 << 18;
     }
 }
 
@@ -288,6 +305,7 @@ pub struct TextureSelector {
 ///
 /// Corresponds to [WebGPU `GPUTextureSampleType`](
 /// https://gpuweb.github.io/gpuweb/#enumdef-gputexturesampletype).
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum TextureSampleType {
@@ -370,6 +388,7 @@ impl Default for TextureSampleType {
 ///
 /// Corresponds to [WebGPU `GPUStorageTextureAccess`](
 /// https://gpuweb.github.io/gpuweb/#enumdef-gpustoragetextureaccess).
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
@@ -437,6 +456,89 @@ pub enum StorageTextureAccess {
     Atomic,
 }
 
+/// Specifies the component swizzle for a channel.
+///
+/// Used in [`TextureComponentSwizzle`]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum ComponentSwizzle {
+    /// Force its value to 0.
+    Zero,
+    /// Force its value to 1.
+    One,
+    /// Take its value from the red channel of the texture.
+    R,
+    /// Take its value from the green channel of the texture.
+    G,
+    /// Take its value from the blue channel of the texture.
+    B,
+    /// Take its value from the alpha channel of the texture.
+    A,
+}
+
+/// Specifies the texture component swizzle for each channel.
+///
+/// Used in [`TextureViewDescriptor::swizzle`].
+///
+/// Example:
+/// ```rust
+/// # use wgpu_types::{TextureComponentSwizzle, ComponentSwizzle};
+/// // The swizzle maps `xgxr` to `rg01`, or maps `rgba` to `ag01`
+/// TextureComponentSwizzle {
+///     r: ComponentSwizzle::A,
+///     g: ComponentSwizzle::G,
+///     b: ComponentSwizzle::Zero,
+///     a: ComponentSwizzle::One,
+/// };
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct TextureComponentSwizzle {
+    /// Replace the red channel with the [`ComponentSwizzle`].
+    pub r: ComponentSwizzle,
+    /// Replace the green channel with the [`ComponentSwizzle`].
+    pub g: ComponentSwizzle,
+    /// Replace the blue channel with the [`ComponentSwizzle`].
+    pub b: ComponentSwizzle,
+    /// Replace the alpha channel with the [`ComponentSwizzle`].
+    pub a: ComponentSwizzle,
+}
+
+impl Default for TextureComponentSwizzle {
+    fn default() -> Self {
+        Self {
+            r: ComponentSwizzle::R,
+            g: ComponentSwizzle::G,
+            b: ComponentSwizzle::B,
+            a: ComponentSwizzle::A,
+        }
+    }
+}
+
+impl TextureComponentSwizzle {
+    fn select(&self, component: ComponentSwizzle) -> ComponentSwizzle {
+        match component {
+            ComponentSwizzle::Zero => ComponentSwizzle::Zero,
+            ComponentSwizzle::One => ComponentSwizzle::One,
+            ComponentSwizzle::R => self.r,
+            ComponentSwizzle::G => self.g,
+            ComponentSwizzle::B => self.b,
+            ComponentSwizzle::A => self.a,
+        }
+    }
+
+    /// Computes a swizzle that when applied, is equivalent to applying `self` then `other`,
+    /// like the order of WGSL swizzles (`value.rgba.rgba`).
+    pub fn compose(&self, other: Self) -> Self {
+        Self {
+            r: self.select(other.r),
+            g: self.select(other.g),
+            b: self.select(other.b),
+            a: self.select(other.a),
+        }
+    }
+}
+
 /// Describes a [`TextureView`].
 ///
 /// For use with [`Texture::create_view()`].
@@ -447,6 +549,7 @@ pub enum StorageTextureAccess {
 #[doc = link_to_wgpu_item!(struct TextureView)]
 #[doc = link_to_wgpu_docs!(["`Texture::create_view()`"]: "struct.Texture.html#method.create_view")]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct TextureViewDescriptor<L> {
     /// Debug label of the texture view. This will show up in graphics debuggers for easy identification.
     pub label: L,
@@ -473,6 +576,31 @@ pub struct TextureViewDescriptor<L> {
     /// If `Some(count)`, `base_array_layer + count` must be less or equal to the underlying array count.
     /// If `None`, considered to include the rest of the array layers, but at least 1 in total.
     pub array_layer_count: Option<u32>,
+    /// Texture component swizzle.
+    /// When the texture view is accessed by a shader, the red/green/blue/alpha channels are replaced
+    /// by the value corresponding to the component specified in [`TextureComponentSwizzle`].
+    ///
+    /// This requires [`Features::TEXTURE_COMPONENT_SWIZZLE`] if it is not identity swizzle.
+    pub swizzle: TextureComponentSwizzle,
+}
+
+impl<L> TextureViewDescriptor<L> {
+    /// Takes a closure and maps the label of the texture view descriptor into another.
+    #[must_use]
+    pub fn map_label<'a, K>(&'a self, fun: impl FnOnce(&'a L) -> K) -> TextureViewDescriptor<K> {
+        TextureViewDescriptor {
+            label: fun(&self.label),
+            format: self.format,
+            dimension: self.dimension,
+            usage: self.usage,
+            aspect: self.aspect,
+            base_mip_level: self.base_mip_level,
+            mip_level_count: self.mip_level_count,
+            base_array_layer: self.base_array_layer,
+            array_layer_count: self.array_layer_count,
+            swizzle: self.swizzle,
+        }
+    }
 }
 
 /// Describes a [`Texture`](../wgpu/struct.Texture.html).
@@ -505,12 +633,17 @@ pub struct TextureDescriptor<L, V> {
     ///
     /// Note: currently, only the srgb-ness is allowed to change. (ex: `Rgba8Unorm` texture + `Rgba8UnormSrgb` view)
     pub view_formats: V,
+    /// For devices without [`ARBITRARY_BINDING_VIEW_DIMENSIONS`](crate::DownlevelFlags::ARBITRARY_BINDING_VIEW_DIMENSIONS):
+    /// views of this texture used as bindings must have this as their `dimension`. Pass it
+    /// explicitly, or pass `None` to have it inferred from the texture's dimension and layer count.
+    /// Otherwise it is ignored.
+    pub texture_binding_view_dimension: Option<TextureViewDimension>,
 }
 
 impl<L, V> TextureDescriptor<L, V> {
     /// Takes a closure and maps the label of the texture descriptor into another.
     #[must_use]
-    pub fn map_label<K>(&self, fun: impl FnOnce(&L) -> K) -> TextureDescriptor<K, V>
+    pub fn map_label<'a, K>(&'a self, fun: impl FnOnce(&'a L) -> K) -> TextureDescriptor<K, V>
     where
         V: Clone,
     {
@@ -523,19 +656,17 @@ impl<L, V> TextureDescriptor<L, V> {
             format: self.format,
             usage: self.usage,
             view_formats: self.view_formats.clone(),
+            texture_binding_view_dimension: self.texture_binding_view_dimension,
         }
     }
 
     /// Maps the label and view formats of the texture descriptor into another.
     #[must_use]
-    pub fn map_label_and_view_formats<K, M>(
-        &self,
-        l_fun: impl FnOnce(&L) -> K,
-        v_fun: impl FnOnce(V) -> M,
-    ) -> TextureDescriptor<K, M>
-    where
-        V: Clone,
-    {
+    pub fn map_label_and_view_formats<'a, K, M>(
+        &'a self,
+        l_fun: impl FnOnce(&'a L) -> K,
+        v_fun: impl FnOnce(&'a V) -> M,
+    ) -> TextureDescriptor<K, M> {
         TextureDescriptor {
             label: l_fun(&self.label),
             size: self.size,
@@ -544,7 +675,8 @@ impl<L, V> TextureDescriptor<L, V> {
             dimension: self.dimension,
             format: self.format,
             usage: self.usage,
-            view_formats: v_fun(self.view_formats.clone()),
+            view_formats: v_fun(&self.view_formats),
+            texture_binding_view_dimension: self.texture_binding_view_dimension,
         }
     }
 
@@ -567,6 +699,7 @@ impl<L, V> TextureDescriptor<L, V> {
     ///   format: wgpu::TextureFormat::Rgba8Sint,
     ///   usage: wgpu::TextureUsages::empty(),
     ///   view_formats: &[],
+    ///   texture_binding_view_dimension: None,
     /// };
     ///
     /// assert_eq!(desc.mip_level_size(0), Some(wgpu::Extent3d { width: 100, height: 60, depth_or_array_layers: 1 }));
@@ -587,25 +720,55 @@ impl<L, V> TextureDescriptor<L, V> {
         Some(self.size.mip_level_size(level, self.dimension))
     }
 
-    /// Computes the render extent of this texture.
+    /// Computes the [render extent] of this texture.
     ///
     /// This is a low-level helper exported for use by wgpu-core.
     ///
-    /// <https://gpuweb.github.io/gpuweb/#abstract-opdef-compute-render-extent>
-    ///
     /// # Panics
     ///
-    /// If the mip level is out of range.
+    /// - If the mip level is out of range.
+    /// - If `self` is a multi-planar format and `plane` does not specify a valid plane.
+    /// - If `self` is a single-plane format and a `plane` is specified.
+    ///
+    /// [render extent]: https://gpuweb.github.io/gpuweb/#abstract-opdef-compute-render-extent
     #[doc(hidden)]
     #[must_use]
     pub fn compute_render_extent(&self, mip_level: u32, plane: Option<u32>) -> Extent3d {
+        // Rendering never targets more than one mip level, array layer, volume slice, or
+        // texture plane. The two-dimensional render extent is the full plane.
+        Extent3d {
+            depth_or_array_layers: 1,
+            ..self.plane_size(mip_level, plane)
+        }
+    }
+
+    /// Computes the size of the indicated plane of this texture.
+    ///
+    /// This is a low-level helper used by [`compute_render_extent`], and exported for use
+    /// by texture copy validation in wgpu-core.
+    ///
+    /// # Panics
+    ///
+    /// - If the mip level is out of range.
+    /// - If `self` is a multi-planar format and `plane` does not specify a valid plane.
+    /// - If `self` is a single-plane format and a `plane` is specified.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn plane_size(&self, mip_level: u32, plane: Option<u32>) -> Extent3d {
+        // This ought to be a panic condition within `subsampling_factors`, but it is a
+        // documented public function, and did not previously panic in this case.
+        assert_eq!(plane.is_some(), self.format.is_multi_planar_format());
+
         let Extent3d {
             width,
             height,
-            depth_or_array_layers: _,
+            depth_or_array_layers,
         } = self.mip_level_size(mip_level).expect("invalid mip level");
 
         let (w_subsampling, h_subsampling) = self.format.subsampling_factors(plane);
+
+        debug_assert!(width % w_subsampling == 0);
+        debug_assert!(height % h_subsampling == 0);
 
         let width = width / w_subsampling;
         let height = height / h_subsampling;
@@ -613,7 +776,7 @@ impl<L, V> TextureDescriptor<L, V> {
         Extent3d {
             width,
             height,
-            depth_or_array_layers: 1,
+            depth_or_array_layers,
         }
     }
 
@@ -625,6 +788,40 @@ impl<L, V> TextureDescriptor<L, V> {
         match self.dimension {
             TextureDimension::D1 | TextureDimension::D3 => 1,
             TextureDimension::D2 => self.size.depth_or_array_layers,
+        }
+    }
+
+    /// Returns the theoretical memory footprint of a texture.
+    ///
+    /// Actual memory usage may greatly exceed this value due to alignment and padding.
+    #[must_use]
+    pub fn theoretical_memory_footprint(&self) -> u64 {
+        (0..self.mip_level_count).fold(0, |acc, level| {
+            acc.saturating_add(
+                self.format.theoretical_memory_footprint(
+                    self.mip_level_size(level)
+                        .expect("mipmap level should be inbounds"),
+                ),
+            )
+        })
+    }
+
+    /// Infer the view dimension from a given descriptor.
+    ///
+    /// This is used when ARBITRARY_BINDING_VIEW_DIMENSIONS is not set.
+    /// See <https://gpuweb.github.io/gpuweb/#dom-gpudevice-createtexture>
+    #[must_use]
+    pub fn default_view_dimension(&self) -> TextureViewDimension {
+        match self.dimension {
+            TextureDimension::D1 => TextureViewDimension::D1,
+            TextureDimension::D2 => {
+                if self.array_layer_count() == 1 {
+                    TextureViewDimension::D2
+                } else {
+                    TextureViewDimension::D2Array
+                }
+            }
+            TextureDimension::D3 => TextureViewDimension::D3,
         }
     }
 }
@@ -683,12 +880,33 @@ impl<L: Default> Default for SamplerDescriptor<L> {
     }
 }
 
+impl<L> SamplerDescriptor<L> {
+    /// Takes a closure and maps the label of the sampler descriptor into another.
+    #[must_use]
+    pub fn map_label<'a, K>(&'a self, fun: impl FnOnce(&'a L) -> K) -> SamplerDescriptor<K> {
+        SamplerDescriptor {
+            label: fun(&self.label),
+            address_mode_u: self.address_mode_u,
+            address_mode_v: self.address_mode_v,
+            address_mode_w: self.address_mode_w,
+            mag_filter: self.mag_filter,
+            min_filter: self.min_filter,
+            mipmap_filter: self.mipmap_filter,
+            lod_min_clamp: self.lod_min_clamp,
+            lod_max_clamp: self.lod_max_clamp,
+            compare: self.compare,
+            anisotropy_clamp: self.anisotropy_clamp,
+            border_color: self.border_color,
+        }
+    }
+}
+
 /// How edges should be handled in texture addressing.
 ///
 /// Corresponds to [WebGPU `GPUAddressMode`](
 /// https://gpuweb.github.io/gpuweb/#enumdef-gpuaddressmode).
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Hash, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, ConstDefault!, Hash, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum AddressMode {
@@ -696,7 +914,7 @@ pub enum AddressMode {
     ///
     /// -0.25 -> 0.0
     /// 1.25  -> 1.0
-    #[default]
+    #[custom(default)]
     ClampToEdge = 0,
     /// Repeat the texture in a tiling fashion
     ///
@@ -721,14 +939,14 @@ pub enum AddressMode {
 /// Corresponds to [WebGPU `GPUFilterMode`](
 /// https://gpuweb.github.io/gpuweb/#enumdef-gpufiltermode).
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Hash, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, ConstDefault!, Hash, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum FilterMode {
     /// Nearest neighbor sampling.
     ///
     /// This creates a pixelated effect.
-    #[default]
+    #[custom(default)]
     Nearest = 0,
     /// Linear Interpolation
     ///
@@ -741,14 +959,14 @@ pub enum FilterMode {
 /// Corresponds to [WebGPU `GPUMipmapFilterMode`](
 /// https://gpuweb.github.io/gpuweb/#enumdef-gpumipmapfiltermode).
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Hash, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, ConstDefault!, Hash, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum MipmapFilterMode {
     /// Nearest neighbor sampling.
     ///
     /// Return the value of the texel nearest to the texture coordinates.
-    #[default]
+    #[custom(default)]
     Nearest = 0,
     /// Linear Interpolation
     ///
@@ -790,7 +1008,7 @@ pub enum SamplerBorderColor {
 /// Corresponds to [WebGPU `GPUTexelCopyBufferLayout`](
 /// https://gpuweb.github.io/gpuweb/#dictdef-gpuimagedatalayout).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, ConstDefault!)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TexelCopyBufferLayout {
     /// Offset into the buffer that is the start of the texture. Must be a multiple of texture block size.
@@ -803,7 +1021,8 @@ pub struct TexelCopyBufferLayout {
     /// This value is required if there are multiple rows (i.e. height or depth is more than one pixel or pixel block for compressed textures)
     ///
     /// Must be a multiple of 256 for [`CommandEncoder::copy_buffer_to_texture`][CEcbtt]
-    /// and [`CommandEncoder::copy_texture_to_buffer`][CEcttb]. You must manually pad the
+    /// and [`CommandEncoder::copy_texture_to_buffer`][CEcttb], unless
+    /// [`Features::UNRESTRICTED_BYTES_PER_ROW`] is enabled. You must manually pad the
     /// buffer as if the image width is a multiple of 256. An image of size (500, 500) can be
     /// written to a buffer of size (512, 500) with `bytes_per_row` of 512,
     ///
@@ -884,7 +1103,7 @@ impl<T> TexelCopyTextureInfo<T> {
 
 /// Subresource range within an image
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, ConstDefault!, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct ImageSubresourceRange {
@@ -971,7 +1190,7 @@ impl ImageSubresourceRange {
     #[must_use]
     pub fn mip_range(&self, mip_level_count: u32) -> Range<u32> {
         self.base_mip_level..match self.mip_level_count {
-            Some(mip_level_count) => self.base_mip_level + mip_level_count,
+            Some(mip_level_count) => self.base_mip_level.saturating_add(mip_level_count),
             None => mip_level_count,
         }
     }
@@ -980,7 +1199,7 @@ impl ImageSubresourceRange {
     #[must_use]
     pub fn layer_range(&self, array_layer_count: u32) -> Range<u32> {
         self.base_array_layer..match self.array_layer_count {
-            Some(array_layer_count) => self.base_array_layer + array_layer_count,
+            Some(array_layer_count) => self.base_array_layer.saturating_add(array_layer_count),
             None => array_layer_count,
         }
     }

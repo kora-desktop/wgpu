@@ -2,7 +2,7 @@ use alloc::{string::String, sync::Arc, vec::Vec};
 use core::ptr;
 use std::thread;
 
-use parking_lot::Mutex;
+use wgpu_sync::{atomic::AtomicU64, Mutex};
 use windows::{
     core::Interface as _,
     Win32::{
@@ -13,7 +13,6 @@ use windows::{
         },
         Foundation::{GetLastError, ERROR_NO_MORE_ITEMS},
         Graphics::{Direct3D, Direct3D12, Dxgi},
-        UI::WindowsAndMessaging,
     },
 };
 
@@ -21,12 +20,11 @@ use super::D3D12Lib;
 use crate::{
     auxil::{
         self,
-        dxgi::{factory::DxgiAdapter, result::HResult},
+        dxgi::{
+            dcomp::DCompLib, device_factory::DeviceFactory, factory::DxgiAdapter, result::HResult,
+        },
     },
-    dx12::{
-        dcomp::DCompLib, device_creation::DeviceFactory, shader_compilation, FeatureLevel,
-        ShaderModel, SurfaceTarget,
-    },
+    dx12::{shader_compilation, FeatureLevel, ShaderModel},
 };
 
 impl Drop for super::Adapter {
@@ -59,6 +57,100 @@ impl super::Adapter {
 
     pub fn raw_adapter(&self) -> &DxgiAdapter {
         &self.raw
+    }
+
+    /// # Safety
+    ///
+    /// - `raw_device` must be created from this adapter, using the same D3D12 runtime
+    ///   that wgpu uses (for example, the same Agility SDK).
+    /// - `features` and `limits` must be supported by this adapter.
+    ///
+    /// wgpu-hal takes ownership of the `raw_device` and `raw_queue` references and
+    /// releases them when the device is dropped.
+    pub unsafe fn device_from_raw(
+        &self,
+        raw_device: Direct3D12::ID3D12Device,
+        raw_queue: Direct3D12::ID3D12CommandQueue,
+        features: wgt::Features,
+        limits: &wgt::Limits,
+        memory_hints: &wgt::MemoryHints,
+    ) -> Result<crate::OpenDevice<super::Api>, crate::DeviceError> {
+        let adapter_luid = unsafe { self.raw.GetDesc2() }
+            .into_device_result("Adapter description")?
+            .AdapterLuid;
+        let device_luid = unsafe { raw_device.GetAdapterLuid() };
+        if device_luid != adapter_luid {
+            log::error!(
+               "device_from_raw: device adapter LUID {device_luid:?} does not match adapter LUID {adapter_luid:?}"
+           );
+            return Err(crate::DeviceError::Unexpected);
+        }
+
+        let queue_type = unsafe { raw_queue.GetDesc() }.Type;
+        if queue_type != Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT {
+            log::error!("device_from_raw: queue type {queue_type:?} is not a direct queue");
+            return Err(crate::DeviceError::Unexpected);
+        }
+
+        let mut queue_device: Option<Direct3D12::ID3D12Device> = None;
+        unsafe { raw_queue.GetDevice(&mut queue_device) }
+            .into_device_result("Queue device query")?;
+        let as_unknown =
+            |device: &Direct3D12::ID3D12Device| device.cast::<windows::core::IUnknown>().ok();
+        let same_device = queue_device
+            .as_ref()
+            .and_then(as_unknown)
+            .is_some_and(|queue_device| Some(queue_device) == as_unknown(&raw_device));
+        if !same_device {
+            log::error!("device_from_raw: queue was not created on the given device");
+            return Err(crate::DeviceError::Unexpected);
+        }
+
+        unsafe { self.open_with_raw(raw_device, raw_queue, features, limits, memory_hints) }
+    }
+
+    /// # Safety
+    ///
+    /// See [`Self::device_from_raw`].
+    unsafe fn open_with_raw(
+        &self,
+        raw_device: Direct3D12::ID3D12Device,
+        raw_queue: Direct3D12::ID3D12CommandQueue,
+        features: wgt::Features,
+        limits: &wgt::Limits,
+        memory_hints: &wgt::MemoryHints,
+    ) -> Result<crate::OpenDevice<super::Api>, crate::DeviceError> {
+        let device = super::Device::new(
+            self.raw.clone(),
+            raw_device,
+            raw_queue.clone(),
+            features,
+            limits,
+            memory_hints,
+            self.private_caps,
+            &self.library,
+            &self.dcomp_lib,
+            self.memory_budget_thresholds,
+            self.compiler_container.clone(),
+            self.options.clone(),
+        )?;
+        let idle_fence: Direct3D12::ID3D12Fence =
+            unsafe { device.raw.CreateFence(0, Direct3D12::D3D12_FENCE_FLAG_NONE) }
+                .into_device_result("Queue idle fence creation")?;
+        let idle_event = super::Event::create(false, false)?;
+
+        Ok(crate::OpenDevice {
+            device,
+            queue: super::Queue {
+                raw: raw_queue,
+                temp_lists: Mutex::new(Vec::new()),
+                idle_fence,
+                idle_event,
+                idle_fence_value: AtomicU64::new(0),
+                pending_waits: Mutex::new(Vec::new()),
+                pending_signals: Mutex::new(Vec::new()),
+            },
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -127,11 +219,11 @@ impl super::Adapter {
         }
         .unwrap();
         let max_feature_level = match device_levels.MaxSupportedFeatureLevel {
-            Direct3D::D3D_FEATURE_LEVEL_11_0 => FeatureLevel::_11_0,
-            Direct3D::D3D_FEATURE_LEVEL_11_1 => FeatureLevel::_11_1,
-            Direct3D::D3D_FEATURE_LEVEL_12_0 => FeatureLevel::_12_0,
-            Direct3D::D3D_FEATURE_LEVEL_12_1 => FeatureLevel::_12_1,
-            Direct3D::D3D_FEATURE_LEVEL_12_2 => FeatureLevel::_12_2,
+            Direct3D::D3D_FEATURE_LEVEL_11_0 => FeatureLevel::V11_0,
+            Direct3D::D3D_FEATURE_LEVEL_11_1 => FeatureLevel::V11_1,
+            Direct3D::D3D_FEATURE_LEVEL_12_0 => FeatureLevel::V12_0,
+            Direct3D::D3D_FEATURE_LEVEL_12_1 => FeatureLevel::V12_1,
+            Direct3D::D3D_FEATURE_LEVEL_12_2 => FeatureLevel::V12_2,
             fl => {
                 if let Some(telemetry) = telemetry {
                     (telemetry.d3d12_expose_adapter)(
@@ -207,7 +299,7 @@ impl super::Adapter {
             driver_info: String::new(),
             subgroup_min_size: features1.WaveLaneCountMin,
             subgroup_max_size: features1.WaveLaneCountMax,
-            transient_saves_memory: false,
+            transient_saves_memory: Some(false),
             limit_bucket: None,
         };
 
@@ -369,22 +461,22 @@ impl super::Adapter {
                 .is_ok()
                 {
                     break match sm.HighestShaderModel {
-                        Direct3D12::D3D_SHADER_MODEL_5_1 => ShaderModel::_5_1,
-                        Direct3D12::D3D_SHADER_MODEL_6_0 => ShaderModel::_6_0,
-                        Direct3D12::D3D_SHADER_MODEL_6_1 => ShaderModel::_6_1,
-                        Direct3D12::D3D_SHADER_MODEL_6_2 => ShaderModel::_6_2,
-                        Direct3D12::D3D_SHADER_MODEL_6_3 => ShaderModel::_6_3,
-                        Direct3D12::D3D_SHADER_MODEL_6_4 => ShaderModel::_6_4,
-                        Direct3D12::D3D_SHADER_MODEL_6_5 => ShaderModel::_6_5,
-                        Direct3D12::D3D_SHADER_MODEL_6_6 => ShaderModel::_6_6,
-                        Direct3D12::D3D_SHADER_MODEL_6_7 => ShaderModel::_6_7,
-                        Direct3D12::D3D_SHADER_MODEL_6_8 => ShaderModel::_6_8,
-                        Direct3D12::D3D_SHADER_MODEL_6_9 => ShaderModel::_6_9,
+                        Direct3D12::D3D_SHADER_MODEL_5_1 => ShaderModel::V5_1,
+                        Direct3D12::D3D_SHADER_MODEL_6_0 => ShaderModel::V6_0,
+                        Direct3D12::D3D_SHADER_MODEL_6_1 => ShaderModel::V6_1,
+                        Direct3D12::D3D_SHADER_MODEL_6_2 => ShaderModel::V6_2,
+                        Direct3D12::D3D_SHADER_MODEL_6_3 => ShaderModel::V6_3,
+                        Direct3D12::D3D_SHADER_MODEL_6_4 => ShaderModel::V6_4,
+                        Direct3D12::D3D_SHADER_MODEL_6_5 => ShaderModel::V6_5,
+                        Direct3D12::D3D_SHADER_MODEL_6_6 => ShaderModel::V6_6,
+                        Direct3D12::D3D_SHADER_MODEL_6_7 => ShaderModel::V6_7,
+                        Direct3D12::D3D_SHADER_MODEL_6_8 => ShaderModel::V6_8,
+                        Direct3D12::D3D_SHADER_MODEL_6_9 => ShaderModel::V6_9,
                         _ => unreachable!(),
                     };
                 }
             } else {
-                break ShaderModel::_5_1;
+                break ShaderModel::V5_1;
             }
         };
 
@@ -395,22 +487,22 @@ impl super::Adapter {
 
         let shader_model = if let Some(max_shader_model) = wgt_shader_model {
             let max_dxc_shader_model = match max_shader_model {
-                wgt::DxcShaderModel::V6_0 => ShaderModel::_6_0,
-                wgt::DxcShaderModel::V6_1 => ShaderModel::_6_1,
-                wgt::DxcShaderModel::V6_2 => ShaderModel::_6_2,
-                wgt::DxcShaderModel::V6_3 => ShaderModel::_6_3,
-                wgt::DxcShaderModel::V6_4 => ShaderModel::_6_4,
-                wgt::DxcShaderModel::V6_5 => ShaderModel::_6_5,
-                wgt::DxcShaderModel::V6_6 => ShaderModel::_6_6,
-                wgt::DxcShaderModel::V6_7 => ShaderModel::_6_7,
-                wgt::DxcShaderModel::V6_8 => ShaderModel::_6_8,
-                wgt::DxcShaderModel::V6_9 => ShaderModel::_6_9,
+                wgt::DxcShaderModel::V6_0 => ShaderModel::V6_0,
+                wgt::DxcShaderModel::V6_1 => ShaderModel::V6_1,
+                wgt::DxcShaderModel::V6_2 => ShaderModel::V6_2,
+                wgt::DxcShaderModel::V6_3 => ShaderModel::V6_3,
+                wgt::DxcShaderModel::V6_4 => ShaderModel::V6_4,
+                wgt::DxcShaderModel::V6_5 => ShaderModel::V6_5,
+                wgt::DxcShaderModel::V6_6 => ShaderModel::V6_6,
+                wgt::DxcShaderModel::V6_7 => ShaderModel::V6_7,
+                wgt::DxcShaderModel::V6_8 => ShaderModel::V6_8,
+                wgt::DxcShaderModel::V6_9 => ShaderModel::V6_9,
             };
 
             let shader_model = max_device_shader_model.min(max_dxc_shader_model);
 
             match shader_model {
-                ShaderModel::_5_1 => {
+                ShaderModel::V5_1 => {
                     if let Some(telemetry) = telemetry {
                         (telemetry.d3d12_expose_adapter)(
                             &desc,
@@ -421,16 +513,16 @@ impl super::Adapter {
                     // don't expose this adapter if it doesn't support DXIL
                     return None;
                 }
-                ShaderModel::_6_0 => naga::back::hlsl::ShaderModel::V6_0,
-                ShaderModel::_6_1 => naga::back::hlsl::ShaderModel::V6_1,
-                ShaderModel::_6_2 => naga::back::hlsl::ShaderModel::V6_2,
-                ShaderModel::_6_3 => naga::back::hlsl::ShaderModel::V6_3,
-                ShaderModel::_6_4 => naga::back::hlsl::ShaderModel::V6_4,
-                ShaderModel::_6_5 => naga::back::hlsl::ShaderModel::V6_5,
-                ShaderModel::_6_6 => naga::back::hlsl::ShaderModel::V6_6,
-                ShaderModel::_6_7 => naga::back::hlsl::ShaderModel::V6_7,
-                ShaderModel::_6_8 => naga::back::hlsl::ShaderModel::V6_8,
-                ShaderModel::_6_9 => naga::back::hlsl::ShaderModel::V6_9,
+                ShaderModel::V6_0 => naga::back::hlsl::ShaderModel::V6_0,
+                ShaderModel::V6_1 => naga::back::hlsl::ShaderModel::V6_1,
+                ShaderModel::V6_2 => naga::back::hlsl::ShaderModel::V6_2,
+                ShaderModel::V6_3 => naga::back::hlsl::ShaderModel::V6_3,
+                ShaderModel::V6_4 => naga::back::hlsl::ShaderModel::V6_4,
+                ShaderModel::V6_5 => naga::back::hlsl::ShaderModel::V6_5,
+                ShaderModel::V6_6 => naga::back::hlsl::ShaderModel::V6_6,
+                ShaderModel::V6_7 => naga::back::hlsl::ShaderModel::V6_7,
+                ShaderModel::V6_8 => naga::back::hlsl::ShaderModel::V6_8,
+                ShaderModel::V6_9 => naga::back::hlsl::ShaderModel::V6_9,
             }
         } else {
             naga::back::hlsl::ShaderModel::V5_1
@@ -458,32 +550,39 @@ impl super::Adapter {
 
         // these should always be available on d3d12
         let mut features = wgt::Features::empty()
-            | wgt::Features::DEPTH_CLIP_CONTROL
-            | wgt::Features::DEPTH32FLOAT_STENCIL8
-            | wgt::Features::INDIRECT_FIRST_INSTANCE
-            | wgt::Features::MAPPABLE_PRIMARY_BUFFERS
-            | wgt::Features::MULTI_DRAW_INDIRECT_COUNT
             | wgt::Features::ADDRESS_MODE_CLAMP_TO_BORDER
             | wgt::Features::ADDRESS_MODE_CLAMP_TO_ZERO
-            | wgt::Features::POLYGON_MODE_LINE
-            | wgt::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
-            | wgt::Features::TIMESTAMP_QUERY
-            | wgt::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
-            | wgt::Features::TIMESTAMP_QUERY_INSIDE_PASSES
-            | wgt::Features::TEXTURE_COMPRESSION_BC
-            | wgt::Features::TEXTURE_COMPRESSION_BC_SLICED_3D
             | wgt::Features::CLEAR_TEXTURE
-            | wgt::Features::TEXTURE_FORMAT_16BIT_NORM
+            | wgt::Features::DEPTH32FLOAT_STENCIL8
+            | wgt::Features::DEPTH_CLIP_CONTROL
+            | wgt::Features::DUAL_SOURCE_BLENDING
+            | wgt::Features::EXTERNAL_TEXTURE
+            | wgt::Features::FLOAT32_BLENDABLE
+            | wgt::Features::FLOAT32_FILTERABLE
             | wgt::Features::IMMEDIATES
+            | wgt::Features::INDIRECT_FIRST_INSTANCE
+            | wgt::Features::MAPPABLE_PRIMARY_BUFFERS
+            | wgt::Features::MEMORY_DECORATION_COHERENT
+            | wgt::Features::MULTI_DRAW_INDIRECT_COUNT
+            | wgt::Features::PASSTHROUGH_SHADERS
+            | wgt::Features::POLYGON_MODE_LINE
             | wgt::Features::PRIMITIVE_INDEX
             | wgt::Features::RG11B10UFLOAT_RENDERABLE
-            | wgt::Features::DUAL_SOURCE_BLENDING
-            | wgt::Features::TEXTURE_FORMAT_NV12
-            | wgt::Features::FLOAT32_FILTERABLE
+            | wgt::Features::SHADER_EARLY_DEPTH_TEST
+            | wgt::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
             | wgt::Features::TEXTURE_ATOMIC
-            | wgt::Features::PASSTHROUGH_SHADERS
-            | wgt::Features::EXTERNAL_TEXTURE
-            | wgt::Features::MEMORY_DECORATION_COHERENT;
+            | wgt::Features::TEXTURE_COMPONENT_SWIZZLE
+            | wgt::Features::TEXTURE_COMPRESSION_BC
+            | wgt::Features::TEXTURE_COMPRESSION_BC_SLICED_3D
+            | wgt::Features::TEXTURE_FORMAT_16BIT_NORM
+            | wgt::Features::TEXTURE_FORMAT_NV12
+            | wgt::Features::TIMESTAMP_QUERY
+            | wgt::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+            | wgt::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+        features.set(
+            wgt::Features::UNRESTRICTED_BYTES_PER_ROW,
+            unrestricted_buffer_texture_copy_pitch_supported,
+        );
 
         //TODO: in order to expose this, we need to run a compute shader
         // that extract the necessary statistics out of the D3D12 result.
@@ -491,7 +590,7 @@ impl super::Adapter {
         // write the results there, and issue a bunch of copy commands.
         //| wgt::Features::PIPELINE_STATISTICS_QUERY
 
-        if max_feature_level >= FeatureLevel::_11_1 {
+        if max_feature_level >= FeatureLevel::V11_1 {
             features |= wgt::Features::VERTEX_WRITABLE_STORAGE;
         }
 
@@ -583,6 +682,10 @@ impl super::Adapter {
 
         features.set(
             wgt::Features::SHADER_F16,
+            shader_model >= naga::back::hlsl::ShaderModel::V6_2 && float16_supported,
+        );
+        features.set(
+            wgt::Features::SHADER_I16,
             shader_model >= naga::back::hlsl::ShaderModel::V6_2 && float16_supported,
         );
 
@@ -710,7 +813,7 @@ impl super::Adapter {
                 && shader_model >= naga::back::hlsl::ShaderModel::V6_1
         };
         features.set(
-            wgt::Features::SHADER_BARYCENTRICS,
+            wgt::Features::SHADER_BARYCENTRICS | wgt::Features::SHADER_PER_VERTEX,
             shader_barycentrics_supported,
         );
 
@@ -743,23 +846,23 @@ impl super::Adapter {
         // Source: https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-limits#memory-limits-and-costs
         //
         // Per pipeline layout:
-        // - RootElement::Constant, (immediates) 32 root constants
+        // - RootElement::Immediates, 32 root constants
         //     (bounded by maxImmediateSize) = 32 x 4 bytes = 128 bytes
-        // - RootElement::SamplerHeap, a root table = 4 bytes
+        // - RootElement::SamplerHeapDescriptorTable, a descriptor table = 4 bytes
         // - RootElement::SpecialConstantBuffer, 3 root constants = 3 x 4 bytes = 12 bytes
-        // - RootElement::DynamicOffsetsBuffer, a root constant per dynamic storage buffer
+        // - RootElement::DynamicStorageBufferOffsets, a root constant per dynamic storage buffer
         //     (bounded by maxDynamicStorageBuffersPerPipelineLayout) = 4 x 4 bytes = 16 bytes
         // - RootElement::DynamicUniformBuffer, a root descriptor per dynamic uniform buffer
         //     (bounded by maxDynamicUniformBuffersPerPipelineLayout) = 8 x 8 bytes = 64 bytes
         // Per bind group:
-        // - RootElement::Table, a root table
+        // - RootElement::DescriptorTable, a descriptor table
         //     (bounded by maxBindGroups) = 8 x 4 bytes = 32 bytes
         //
         // Source: logic in `create_pipeline_layout`
         //
         // Total: 128 + 4 + 12 + 16 + 64 + 32 = 256 bytes
         //
-        let max_immediate_size = 128;
+        let max_immediate_size = super::MAX_IMMEDIATE_SIZE;
         let max_bind_groups = 8;
         let max_dynamic_uniform_buffers_per_pipeline_layout = 8;
         let max_dynamic_storage_buffers_per_pipeline_layout = 4;
@@ -807,7 +910,7 @@ impl super::Adapter {
         // "Maximum number of Unordered Access Views in all descriptor tables across all stages"
         let max_uav_across_all_stages = match rbt {
             ResourceBindingTier::T1 => match max_feature_level {
-                FeatureLevel::_11_0 => 8,
+                FeatureLevel::V11_0 => 8,
                 _ => 64,
             },
             ResourceBindingTier::T2 => 64,
@@ -852,6 +955,193 @@ impl super::Adapter {
             );
         }
 
+        // Source: https://microsoft.github.io/DirectX-Specs/d3d/MeshShader.html#dispatchmesh-api
+        let max_task_mesh_workgroup_total_count = if mesh_shader_supported {
+            2u32.pow(22)
+        } else {
+            0
+        };
+        // Technically it says "64k" but I highly doubt they want 65536 for compute and exactly 64,000 for task workgroups
+        let max_task_mesh_workgroups_per_dimension = if mesh_shader_supported {
+            Direct3D12::D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION
+        } else {
+            0
+        };
+
+        let capabilities = crate::Capabilities {
+            limits: auxil::adjust_raw_limits(wgt::Limits {
+                //
+                // WebGPU LIMITS:
+                // Based on https://gpuweb.github.io/gpuweb/correspondence/#limits
+                //
+                // 16384
+                max_texture_dimension_1d: Direct3D12::D3D12_REQ_TEXTURE1D_U_DIMENSION,
+                // 16384
+                max_texture_dimension_2d: Direct3D12::D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
+                    .min(Direct3D12::D3D12_REQ_TEXTURECUBE_DIMENSION),
+                // 2048
+                max_texture_dimension_3d: Direct3D12::D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION,
+                // 2048
+                max_texture_array_layers: Direct3D12::D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION,
+                // No limit.
+                max_bind_groups_plus_vertex_buffers: u32::MAX,
+                // No limit.
+                max_bindings_per_bind_group: u32::MAX,
+                max_sampled_textures_per_shader_stage,
+                max_samplers_per_shader_stage,
+                max_storage_buffers_per_shader_stage,
+                max_storage_buffers_in_vertex_stage: 0,
+                max_storage_buffers_in_fragment_stage: 0,
+                max_storage_textures_per_shader_stage,
+                max_storage_textures_in_vertex_stage: 0,
+                max_storage_textures_in_fragment_stage: 0,
+                max_uniform_buffers_per_shader_stage,
+                // See `InputSlot` param docs: https://learn.microsoft.com/en-ca/windows/win32/api/d3d12/ns-d3d12-d3d12_input_element_desc
+                max_vertex_buffers: 16,
+                // Dx12 does not expose a maximum buffer size in the API.
+                // This limit is chosen to avoid potential issues with drivers should they internally
+                // store buffer sizes using 32 bit ints (a situation we have already encountered with vulkan).
+                max_buffer_size: i32::MAX as u64,
+                max_storage_buffer_binding_size: auxil::MAX_I32_BINDING_SIZE as u64,
+                // 65536
+                max_uniform_buffer_binding_size: Direct3D12::D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT
+                    as u64
+                    * 16,
+                // 256
+                min_uniform_buffer_offset_alignment:
+                    Direct3D12::D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
+                // 16
+                min_storage_buffer_offset_alignment: Direct3D12::D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT,
+                // 30
+                max_vertex_attributes: Direct3D12::D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - 2, // -2 for `SV_VertexID` and `SV_InstanceID`
+                // 2048
+                max_vertex_buffer_array_stride: Direct3D12::D3D12_SO_BUFFER_MAX_STRIDE_IN_BYTES,
+                // 31
+                max_inter_stage_shader_variables: Direct3D12::D3D12_VS_OUTPUT_REGISTER_COUNT
+                    .min(Direct3D12::D3D12_PS_INPUT_REGISTER_COUNT)
+                    - 1, // - 1 for position
+                max_immediate_size,
+                max_bind_groups,
+                max_dynamic_uniform_buffers_per_pipeline_layout,
+                max_dynamic_storage_buffers_per_pipeline_layout,
+                // 8
+                max_color_attachments: Direct3D12::D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT,
+                // 128 (No documented limit)
+                max_color_attachment_bytes_per_sample:
+                    Direct3D12::D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT
+                        * wgt::TextureFormat::MAX_TARGET_PIXEL_BYTE_COST,
+                // From: https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm#18.6.6%20Inter-Thread%20Data%20Sharing
+                max_compute_workgroup_storage_size: 32768,
+                // 1024
+                max_compute_invocations_per_workgroup:
+                    Direct3D12::D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP,
+                // 1024
+                max_compute_workgroup_size_x: Direct3D12::D3D12_CS_THREAD_GROUP_MAX_X,
+                // 1024
+                max_compute_workgroup_size_y: Direct3D12::D3D12_CS_THREAD_GROUP_MAX_Y,
+                // 64
+                max_compute_workgroup_size_z: Direct3D12::D3D12_CS_THREAD_GROUP_MAX_Z,
+                // 65535
+                max_compute_workgroups_per_dimension:
+                    Direct3D12::D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION,
+                //
+                // NATIVE (Non-WebGPU) LIMITS:
+                //
+                max_non_sampler_bindings: 1_000_000,
+                max_binding_array_elements_per_shader_stage: full_heap_count,
+                max_binding_array_sampler_elements_per_shader_stage:
+                    Direct3D12::D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE,
+
+                max_task_workgroup_total_count: max_task_mesh_workgroup_total_count,
+                max_task_workgroups_per_dimension: max_task_mesh_workgroups_per_dimension,
+                max_mesh_workgroup_total_count: max_task_mesh_workgroup_total_count,
+                max_mesh_workgroups_per_dimension: max_task_mesh_workgroups_per_dimension,
+
+                // Source: https://microsoft.github.io/DirectX-Specs/d3d/MeshShader.html#dispatchmesh-api
+                // Assume this inherits from compute shaders
+                max_task_invocations_per_workgroup: if mesh_shader_supported {
+                    Direct3D12::D3D12_CS_4_X_THREAD_GROUP_MAX_THREADS_PER_GROUP
+                } else {
+                    0
+                },
+                max_task_invocations_per_dimension: if mesh_shader_supported {
+                    Direct3D12::D3D12_CS_THREAD_GROUP_MAX_Z
+                } else {
+                    0
+                },
+                // Source: https://microsoft.github.io/DirectX-Specs/d3d/MeshShader.html#amplification-shader-and-mesh-shader
+                max_mesh_invocations_per_workgroup: if mesh_shader_supported { 128 } else { 0 },
+                max_mesh_invocations_per_dimension: if mesh_shader_supported { 128 } else { 0 },
+
+                max_task_payload_size: if mesh_shader_supported { 16384 } else { 0 },
+                max_mesh_output_vertices: if mesh_shader_supported { 256 } else { 0 },
+                max_mesh_output_primitives: if mesh_shader_supported { 256 } else { 0 },
+                // Source: https://microsoft.github.io/DirectX-Specs/d3d/MeshShader.html#sv_rendertargetarrayindex-limitations-based-on-queryable-capability
+                max_mesh_output_layers: if mesh_shader_supported { 8 } else { 0 },
+                max_mesh_multiview_view_count: if mesh_shader_supported {
+                    max_multiview_view_count
+                } else {
+                    0
+                },
+
+                max_blas_primitive_count: if supports_ray_tracing {
+                    1 << 29 // 2^29
+                } else {
+                    0
+                },
+                max_blas_geometry_count: if supports_ray_tracing {
+                    1 << 24 // 2^24
+                } else {
+                    0
+                },
+                max_tlas_instance_count: if supports_ray_tracing {
+                    1 << 24 // 2^24
+                } else {
+                    0
+                },
+                max_acceleration_structures_per_shader_stage,
+                max_buffers_and_acceleration_structures_per_shader_stage: u32::MAX,
+                max_binding_array_acceleration_structure_elements_per_shader_stage:
+                    max_acceleration_structures_per_shader_stage,
+                max_multiview_view_count,
+
+                // not yet implemented
+                max_ray_dispatch_count: 0,
+                max_ray_recursion_depth: 0,
+            }),
+            alignments: crate::Alignments {
+                buffer_copy_offset: wgt::BufferSize::new(
+                    Direct3D12::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64,
+                )
+                .unwrap(),
+                buffer_copy_pitch: wgt::BufferSize::new(
+                    Direct3D12::D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as u64,
+                )
+                .unwrap(),
+                // Direct3D correctly bounds-checks all array accesses:
+                // https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm#18.6.8.2%20Device%20Memory%20Reads
+                uniform_bounds_check_alignment: wgt::BufferSize::new(1).unwrap(),
+                raw_tlas_instance_size: u32::try_from(size_of::<
+                    Direct3D12::D3D12_RAYTRACING_INSTANCE_DESC,
+                >())
+                .unwrap(),
+                ray_tracing_scratch_buffer_alignment:
+                    Direct3D12::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT,
+                // Not yet implemented
+                ray_tracing_pipeline_group_data_size: 0,
+                ray_tracing_pipeline_group_data_alignment: 0,
+                ray_tracing_pipeline_data_offset_alignment: 0,
+            },
+            downlevel,
+            cooperative_matrix_properties: Vec::new(),
+            ray_tracing_invocation_reorder_mode: wgt::RayTracingInvocationReorderMode::None,
+        };
+
+        features.set(
+            wgt::Features::CORE_FEATURES_AND_LIMITS,
+            auxil::supports_core_features_and_limits(&capabilities.limits, &capabilities.downlevel),
+        );
+
         Some(crate::ExposedAdapter {
             adapter: super::Adapter {
                 raw: adapter,
@@ -866,161 +1156,7 @@ impl super::Adapter {
             },
             info,
             features,
-            capabilities: crate::Capabilities {
-                limits: auxil::adjust_raw_limits(wgt::Limits {
-                    //
-                    // WebGPU LIMITS:
-                    // Based on https://gpuweb.github.io/gpuweb/correspondence/#limits
-                    //
-                    // 16384
-                    max_texture_dimension_1d: Direct3D12::D3D12_REQ_TEXTURE1D_U_DIMENSION,
-                    // 16384
-                    max_texture_dimension_2d: Direct3D12::D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
-                        .min(Direct3D12::D3D12_REQ_TEXTURECUBE_DIMENSION),
-                    // 2048
-                    max_texture_dimension_3d: Direct3D12::D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION,
-                    // 2048
-                    max_texture_array_layers: Direct3D12::D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION,
-                    // No real limit.
-                    max_bindings_per_bind_group: u32::MAX,
-                    max_sampled_textures_per_shader_stage,
-                    max_samplers_per_shader_stage,
-                    max_storage_textures_per_shader_stage,
-                    max_storage_buffers_per_shader_stage,
-                    max_uniform_buffers_per_shader_stage,
-                    // See `InputSlot` param docs: https://learn.microsoft.com/en-ca/windows/win32/api/d3d12/ns-d3d12-d3d12_input_element_desc
-                    max_vertex_buffers: 16,
-                    // Dx12 does not expose a maximum buffer size in the API.
-                    // This limit is chosen to avoid potential issues with drivers should they internally
-                    // store buffer sizes using 32 bit ints (a situation we have already encountered with vulkan).
-                    max_buffer_size: i32::MAX as u64,
-                    max_storage_buffer_binding_size: auxil::MAX_I32_BINDING_SIZE as u64,
-                    // 65536
-                    max_uniform_buffer_binding_size:
-                        Direct3D12::D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT as u64 * 16,
-                    // 254
-                    min_uniform_buffer_offset_alignment:
-                        Direct3D12::D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
-                    // 16
-                    min_storage_buffer_offset_alignment:
-                        Direct3D12::D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT,
-                    // 32
-                    max_vertex_attributes: Direct3D12::D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
-                    // 2048
-                    max_vertex_buffer_array_stride: Direct3D12::D3D12_SO_BUFFER_MAX_STRIDE_IN_BYTES,
-                    // 31
-                    max_inter_stage_shader_variables: Direct3D12::D3D12_VS_OUTPUT_REGISTER_COUNT
-                        .min(Direct3D12::D3D12_PS_INPUT_REGISTER_COUNT)
-                        - 1, // - 1 for position
-                    max_immediate_size,
-                    max_bind_groups,
-                    max_dynamic_uniform_buffers_per_pipeline_layout,
-                    max_dynamic_storage_buffers_per_pipeline_layout,
-                    // 8
-                    max_color_attachments: Direct3D12::D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT,
-                    // 128 (No documented limit)
-                    max_color_attachment_bytes_per_sample:
-                        Direct3D12::D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT
-                            * wgt::TextureFormat::MAX_TARGET_PIXEL_BYTE_COST,
-                    // From: https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm#18.6.6%20Inter-Thread%20Data%20Sharing
-                    max_compute_workgroup_storage_size: 32768,
-                    // 1024
-                    max_compute_invocations_per_workgroup:
-                        Direct3D12::D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP,
-                    // 1024
-                    max_compute_workgroup_size_x: Direct3D12::D3D12_CS_THREAD_GROUP_MAX_X,
-                    // 1024
-                    max_compute_workgroup_size_y: Direct3D12::D3D12_CS_THREAD_GROUP_MAX_Y,
-                    // 64
-                    max_compute_workgroup_size_z: Direct3D12::D3D12_CS_THREAD_GROUP_MAX_Z,
-                    // 65535
-                    max_compute_workgroups_per_dimension:
-                        Direct3D12::D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION,
-                    //
-                    // NATIVE (Non-WebGPU) LIMITS:
-                    //
-                    max_non_sampler_bindings: 1_000_000,
-
-                    max_binding_array_elements_per_shader_stage: full_heap_count,
-                    max_binding_array_sampler_elements_per_shader_stage: full_heap_count,
-
-                    // Source: https://microsoft.github.io/DirectX-Specs/d3d/MeshShader.html#dispatchmesh-api
-                    max_task_mesh_workgroup_total_count: if mesh_shader_supported {
-                        2u32.pow(22)
-                    } else {
-                        0
-                    },
-                    // Technically it says "64k" but I highly doubt they want 65536 for compute and exactly 64,000 for task workgroups
-                    max_task_mesh_workgroups_per_dimension: if mesh_shader_supported {
-                        Direct3D12::D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION
-                    } else {
-                        0
-                    },
-                    // Assume this inherits from compute shaders
-                    max_task_invocations_per_workgroup: if mesh_shader_supported {
-                        Direct3D12::D3D12_CS_4_X_THREAD_GROUP_MAX_THREADS_PER_GROUP
-                    } else {
-                        0
-                    },
-                    max_task_invocations_per_dimension: if mesh_shader_supported {
-                        Direct3D12::D3D12_CS_THREAD_GROUP_MAX_Z
-                    } else {
-                        0
-                    },
-                    // Source: https://microsoft.github.io/DirectX-Specs/d3d/MeshShader.html#amplification-shader-and-mesh-shader
-                    max_mesh_invocations_per_workgroup: if mesh_shader_supported { 128 } else { 0 },
-                    max_mesh_invocations_per_dimension: if mesh_shader_supported { 128 } else { 0 },
-
-                    max_task_payload_size: if mesh_shader_supported { 16384 } else { 0 },
-                    max_mesh_output_vertices: if mesh_shader_supported { 256 } else { 0 },
-                    max_mesh_output_primitives: if mesh_shader_supported { 256 } else { 0 },
-                    // Source: https://microsoft.github.io/DirectX-Specs/d3d/MeshShader.html#sv_rendertargetarrayindex-limitations-based-on-queryable-capability
-                    max_mesh_output_layers: if mesh_shader_supported { 8 } else { 0 },
-                    max_mesh_multiview_view_count: if mesh_shader_supported {
-                        max_multiview_view_count
-                    } else {
-                        0
-                    },
-
-                    max_blas_primitive_count: if supports_ray_tracing {
-                        1 << 29 // 2^29
-                    } else {
-                        0
-                    },
-                    max_blas_geometry_count: if supports_ray_tracing {
-                        1 << 24 // 2^24
-                    } else {
-                        0
-                    },
-                    max_tlas_instance_count: if supports_ray_tracing {
-                        1 << 24 // 2^24
-                    } else {
-                        0
-                    },
-                    max_acceleration_structures_per_shader_stage,
-                    max_binding_array_acceleration_structure_elements_per_shader_stage:
-                        max_acceleration_structures_per_shader_stage,
-                    max_multiview_view_count,
-                }),
-                alignments: crate::Alignments {
-                    buffer_copy_offset: wgt::BufferSize::new(
-                        Direct3D12::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64,
-                    )
-                    .unwrap(),
-                    buffer_copy_pitch: wgt::BufferSize::new(
-                        Direct3D12::D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as u64,
-                    )
-                    .unwrap(),
-                    // Direct3D correctly bounds-checks all array accesses:
-                    // https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm#18.6.8.2%20Device%20Memory%20Reads
-                    uniform_bounds_check_alignment: wgt::BufferSize::new(1).unwrap(),
-                    raw_tlas_instance_size: size_of::<Direct3D12::D3D12_RAYTRACING_INSTANCE_DESC>(),
-                    ray_tracing_scratch_buffer_alignment:
-                        Direct3D12::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT,
-                },
-                downlevel,
-                cooperative_matrix_properties: Vec::new(),
-            },
+            capabilities,
         })
     }
 }
@@ -1048,27 +1184,7 @@ impl crate::Adapter for super::Adapter {
             .into_device_result("Queue creation")?
         };
 
-        let device = super::Device::new(
-            self.raw.clone(),
-            self.device.clone(),
-            queue.clone(),
-            features,
-            limits,
-            memory_hints,
-            self.private_caps,
-            &self.library,
-            &self.dcomp_lib,
-            self.memory_budget_thresholds,
-            self.compiler_container.clone(),
-            self.options.clone(),
-        )?;
-        Ok(crate::OpenDevice {
-            device,
-            queue: super::Queue {
-                raw: queue,
-                temp_lists: Mutex::new(Vec::new()),
-            },
-        })
+        unsafe { self.open_with_raw(self.device.clone(), queue, features, limits, memory_hints) }
     }
 
     unsafe fn texture_format_capabilities(
@@ -1249,66 +1365,17 @@ impl crate::Adapter for super::Adapter {
         &self,
         surface: &super::Surface,
     ) -> Option<crate::SurfaceCapabilities> {
-        let current_extent = {
-            match surface.target {
-                SurfaceTarget::WndHandle(wnd_handle)
-                | SurfaceTarget::VisualFromWndHandle {
-                    handle: wnd_handle, ..
-                } => {
-                    let mut rect = Default::default();
-                    if unsafe { WindowsAndMessaging::GetClientRect(wnd_handle, &mut rect) }.is_ok()
-                    {
-                        Some(wgt::Extent3d {
-                            width: (rect.right - rect.left) as u32,
-                            height: (rect.bottom - rect.top) as u32,
-                            depth_or_array_layers: 1,
-                        })
-                    } else {
-                        log::warn!("Unable to get the window client rect");
-                        None
-                    }
-                }
-                SurfaceTarget::Visual(_)
-                | SurfaceTarget::SurfaceHandle(_)
-                | SurfaceTarget::SwapChainPanel(_) => None,
-            }
-        };
+        Some(auxil::dxgi::swapchain::surface_capabilities(
+            &surface.target,
+            surface.supports_allow_tearing,
+        ))
+    }
 
-        let mut present_modes = vec![wgt::PresentMode::Mailbox, wgt::PresentMode::Fifo];
-        if surface.supports_allow_tearing {
-            present_modes.push(wgt::PresentMode::Immediate);
-        }
-
-        Some(crate::SurfaceCapabilities {
-            formats: vec![
-                wgt::TextureFormat::Bgra8UnormSrgb,
-                wgt::TextureFormat::Bgra8Unorm,
-                wgt::TextureFormat::Rgba8UnormSrgb,
-                wgt::TextureFormat::Rgba8Unorm,
-                wgt::TextureFormat::Rgb10a2Unorm,
-                wgt::TextureFormat::Rgba16Float,
-            ],
-            // See https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgidevice1-setmaximumframelatency
-            maximum_frame_latency: 1..=16,
-            current_extent,
-            usage: wgt::TextureUses::COLOR_TARGET
-                | wgt::TextureUses::COPY_SRC
-                | wgt::TextureUses::COPY_DST,
-            present_modes,
-            composite_alpha_modes: match surface.target {
-                SurfaceTarget::WndHandle(_) => vec![wgt::CompositeAlphaMode::Opaque],
-                SurfaceTarget::Visual(_)
-                | SurfaceTarget::VisualFromWndHandle { .. }
-                | SurfaceTarget::SurfaceHandle(_)
-                | SurfaceTarget::SwapChainPanel(_) => vec![
-                    wgt::CompositeAlphaMode::Auto,
-                    wgt::CompositeAlphaMode::Inherit,
-                    wgt::CompositeAlphaMode::Opaque,
-                    wgt::CompositeAlphaMode::PostMultiplied,
-                    wgt::CompositeAlphaMode::PreMultiplied,
-                ],
-            },
-        })
+    unsafe fn surface_display_hdr_info(
+        &self,
+        surface: &super::Surface,
+    ) -> Option<wgt::DisplayHdrInfo> {
+        surface.hdr_source.as_ref()?.display_hdr_info()
     }
 
     unsafe fn get_presentation_timestamp(&self) -> wgt::PresentationTimestamp {
@@ -1324,7 +1391,8 @@ impl crate::Adapter for super::Adapter {
     fn get_ordered_texture_usages(&self) -> wgt::TextureUses {
         wgt::TextureUses::INCLUSIVE
             | wgt::TextureUses::COLOR_TARGET
-            | wgt::TextureUses::DEPTH_STENCIL_WRITE
+            | wgt::TextureUses::DEPTH_WRITE
+            | wgt::TextureUses::STENCIL_WRITE
     }
 }
 

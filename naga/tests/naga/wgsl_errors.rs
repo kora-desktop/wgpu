@@ -200,6 +200,128 @@ fn bad_type_cast() {
 }
 
 #[test]
+fn bitcast_overloads() {
+    let bitcast = |source: &str, dest: &str| {
+        format!("enable f16; fn f(x: {source}) -> {dest} {{ return bitcast<{dest}>(x); }}")
+    };
+
+    for (source, dest) in [
+        ("i32", "u32"),
+        ("u32", "f32"),
+        ("vec3<f32>", "vec3<i32>"),
+        ("f16", "f16"),
+        ("vec2<f16>", "vec2<f16>"),
+        ("vec2<f16>", "i32"),
+        ("vec2<f16>", "u32"),
+        ("vec2<f16>", "f32"),
+        ("vec4<f16>", "vec2<i32>"),
+        ("vec4<f16>", "vec2<u32>"),
+        ("vec4<f16>", "vec2<f32>"),
+        ("vec2<i32>", "vec4<f16>"),
+        ("vec2<u32>", "vec4<f16>"),
+        ("vec2<f32>", "vec4<f16>"),
+        ("i32", "vec2<f16>"),
+        ("u32", "vec2<f16>"),
+        ("f32", "vec2<f16>"),
+    ] {
+        check_success(&bitcast(source, dest));
+    }
+
+    for (source, dest) in [
+        ("bool", "u32"),
+        ("u32", "bool"),
+        ("f16", "u32"),
+        ("u32", "f16"),
+        ("vec3<f16>", "vec3<u32>"),
+        ("vec2<f16>", "vec2<u32>"),
+        ("vec2<f16>", "vec4<f16>"),
+        ("vec4<f16>", "u32"),
+        ("vec2<u32>", "vec3<u32>"),
+        ("vec3<u32>", "vec4<f16>"),
+        ("f32", "vec2<f32>"),
+        ("array<u32, 2>", "u32"),
+        ("u32", "array<u32, 1>"),
+    ] {
+        check_error_matches(&bitcast(source, dest), "cannot cast");
+    }
+}
+
+#[test]
+fn bitcast_int16() {
+    let bitcast = |source: &str, dest: &str| {
+        format!(
+            "enable f16; enable wgpu_int16; \
+             fn f(x: {source}) -> {dest} {{ return bitcast<{dest}>(x); }}"
+        )
+    };
+
+    for (source, dest) in [
+        ("f16", "i16"),
+        ("f16", "u16"),
+        ("i16", "f16"),
+        ("u16", "f16"),
+        ("i16", "u16"),
+        ("vec2<f16>", "vec2<i16>"),
+        ("vec3<f16>", "vec3<u16>"),
+        ("vec4<i16>", "vec4<f16>"),
+        ("vec4<u16>", "vec4<f16>"),
+    ] {
+        no_validation_error(
+            &bitcast(source, dest),
+            Capabilities::SHADER_FLOAT16 | Capabilities::SHADER_INT16,
+        );
+    }
+
+    for (source, dest) in [
+        ("f16", "i32"),
+        ("i16", "f32"),
+        ("i16", "bool"),
+        ("vec2<f16>", "i16"),
+        ("vec2<i16>", "vec3<f16>"),
+        ("vec2<i16>", "vec4<f16>"),
+    ] {
+        check_error_matches(&bitcast(source, dest), "cannot cast");
+    }
+}
+
+#[test]
+fn bitcast_abstract_operand() {
+    for (value, dest) in [
+        ("4294967295", "u32"),
+        ("4294967295", "vec2<u32>"),
+        ("1", "i32"),
+        ("1", "f32"),
+        ("1.0", "f32"),
+        ("1.0", "i32"),
+        ("1.0", "u32"),
+    ] {
+        let dest_value = if dest.starts_with("vec") {
+            format!("{dest}({value})")
+        } else {
+            value.to_string()
+        };
+        check_success(&format!(
+            "fn f() -> {dest} {{ return bitcast<{dest}>({dest_value}); }}"
+        ));
+    }
+
+    check_success("enable f16; fn f() -> vec2<f16> { return bitcast<vec2<f16>>(1); }");
+    check_success("enable f16; fn f() -> vec2<f16> { return bitcast<vec2<f16>>(1.0); }");
+    check_success("enable f16; fn f() -> f16 { return bitcast<f16>(1.0); }");
+    check_success("enable f16; fn f() -> f16 { return bitcast<f16>(1); }");
+    check_success("fn f() -> vec2<u32> { return bitcast<vec2<u32>>(vec2(4294967295, 1)); }");
+    check_success("fn f() -> vec2<f32> { return bitcast<vec2<f32>>(vec2(1, 2)); }");
+    check_success("fn f() -> vec2<i32> { return bitcast<vec2<i32>>(vec2(1.0, 2.0)); }");
+    check_success("enable f16; fn f() -> vec2<f16> { return bitcast<vec2<f16>>(vec2(1, 2)); }");
+    check_success("enable f16; fn f() -> vec2<f16> { return bitcast<vec2<f16>>(vec2(1.0, 2.0)); }");
+    check_success("enable f16; fn f() -> vec4<f16> { return bitcast<vec4<f16>>(vec2(1, 2)); }");
+    check_error_matches(
+        "fn f() -> u32 { return bitcast<u32>(4294967296); }",
+        "cannot",
+    );
+}
+
+#[test]
 fn cross_vec2() {
     check(
         r#"
@@ -219,6 +341,61 @@ error: wrong type passed as argument #1 to `cross`
   = note: allowed type: vec3<f32>
   = note: allowed type: vec3<f16>
   = note: allowed type: vec3<f64>
+
+",
+    );
+}
+
+#[test]
+fn sign_unsigned() {
+    check(
+        r#"
+            @compute @workgroup_size(1)
+            fn main() {
+                var input = vec4<u32>(1u);
+                let value = sign(input);
+            }
+        "#,
+        "\
+error: wrong type passed as argument #1 to `sign`
+  ┌─ wgsl:5:29
+  │
+5 │                 let value = sign(input);
+  │                             ^^^^
+  │
+  = note: `sign` accepts the following types for argument #1:
+  = note: allowed type: {AbstractInt}
+  = note: allowed type: {AbstractFloat}
+  = note: allowed type: i32
+  = note: allowed type: i16
+  = note: allowed type: i64
+  = note: allowed type: f32
+  = note: allowed type: f16
+  = note: allowed type: f64
+  = note: allowed type: vec2<{AbstractInt}>
+  = note: allowed type: vec2<{AbstractFloat}>
+  = note: allowed type: vec2<i32>
+  = note: allowed type: vec2<i16>
+  = note: allowed type: vec2<i64>
+  = note: allowed type: vec2<f32>
+  = note: allowed type: vec2<f16>
+  = note: allowed type: vec2<f64>
+  = note: allowed type: vec3<{AbstractInt}>
+  = note: allowed type: vec3<{AbstractFloat}>
+  = note: allowed type: vec3<i32>
+  = note: allowed type: vec3<i16>
+  = note: allowed type: vec3<i64>
+  = note: allowed type: vec3<f32>
+  = note: allowed type: vec3<f16>
+  = note: allowed type: vec3<f64>
+  = note: allowed type: vec4<{AbstractInt}>
+  = note: allowed type: vec4<{AbstractFloat}>
+  = note: allowed type: vec4<i32>
+  = note: allowed type: vec4<i16>
+  = note: allowed type: vec4<i64>
+  = note: allowed type: vec4<f32>
+  = note: allowed type: vec4<f16>
+  = note: allowed type: vec4<f64>
 
 ",
     );
@@ -590,13 +767,13 @@ fn struct_member_size_too_low() {
     check(
         r#"
             struct Bar {
-                @size(0) data: array<f32>
+                @size(0) data: array<f32, 1>
             }
         "#,
         r#"error: struct member size must be at least 4
   ┌─ wgsl:3:23
   │
-3 │                 @size(0) data: array<f32>
+3 │                 @size(0) data: array<f32, 1>
   │                       ^ must be at least 4
 
 "#,
@@ -972,13 +1149,71 @@ fn matrix_with_bad_type() {
 fn matrix_constructor_inferred() {
     check(
         r#"
+            enable wgpu_f64;
             const m: mat2x2<f64> = mat2x2<f32>(vec2(0), vec2(1));
         "#,
         r#"error: the type of `m` is expected to be `mat2x2<f64>`, but got `mat2x2<f32>`
-  ┌─ wgsl:2:19
+  ┌─ wgsl:3:19
   │
-2 │             const m: mat2x2<f64> = mat2x2<f32>(vec2(0), vec2(1));
+3 │             const m: mat2x2<f64> = mat2x2<f32>(vec2(0), vec2(1));
   │                   ^ definition of `m`
+
+"#,
+    );
+}
+
+#[test]
+fn log_f64() {
+    check(
+        r#"
+            enable wgpu_f64;
+            fn f(x: f64) -> f64 {
+                return log(x);
+            }
+        "#,
+        r#"error: wrong type passed as argument #1 to `log`
+  ┌─ wgsl:3:18
+  │
+3 │             fn f(x: f64) -> f64 {
+  │                  ^ argument #1 has type `f64`
+4 │                 return log(x);
+  │                        ^^^
+  │
+  = note: `log` accepts the following types for argument #1:
+  = note: allowed type: {AbstractFloat}
+  = note: allowed type: f32
+  = note: allowed type: f16
+  = note: allowed type: vec2<{AbstractFloat}>
+  = note: allowed type: vec2<f32>
+  = note: allowed type: vec2<f16>
+  = note: allowed type: vec3<{AbstractFloat}>
+  = note: allowed type: vec3<f32>
+  = note: allowed type: vec3<f16>
+  = note: allowed type: vec4<{AbstractFloat}>
+  = note: allowed type: vec4<f32>
+  = note: allowed type: vec4<f16>
+
+"#,
+    );
+}
+
+#[test]
+fn recursion_depth_expression() {
+    check(
+        include_str!("deep-expression.wgsl"),
+        r#"error: internal WGSL front end error
+ = note: Parser recursion limit exceeded
+
+"#,
+    );
+}
+
+#[test]
+fn recursion_depth_template() {
+    check(
+        include_str!("deep-template.wgsl"),
+        r#"error: internal WGSL front end error
+ = note: Parser recursion limit exceeded
 
 "#,
     );
@@ -1123,10 +1358,10 @@ macro_rules! check_extension_validation {
         // Don't check with explicitly allowed caps, as certain things (currently just
         // `acceleration_structure`s) can be enabled by multiple extensions
         let error = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), !(caps | other_caps))
-            .validate(&module)
-            .map_err(|e| e.into_inner()); // TODO(https://github.com/gfx-rs/wgpu/issues/8153): Add tests for spans
+            .validate(&module).map_err(|e|e.into_inner());
+        let error = error.as_ref(); // TODO(https://github.com/gfx-rs/wgpu/issues/8153): Add tests for spans
         #[allow(clippy::redundant_pattern_matching)]
-        if !matches!(&error, $val_err_pat) {
+        if !matches!(error, $val_err_pat) {
             eprintln!(
                 concat!(
                     "validation error without {:?} does not match pattern:\n",
@@ -1190,6 +1425,16 @@ macro_rules! check_validation {
     }
 }
 
+#[cfg_attr(
+    not(target_pointer_width = "32"),
+    expect(
+        clippy::result_large_err,
+        reason = "`ValidationError` is large enough that it should usually be boxed, \
+              but this is only a test, and it makes the `match` expressions \
+              in the callers a bit cleaner. \
+              This lint does not trigger on 32-bit builds."
+    )
+)]
 #[track_caller]
 fn validation_error(
     source: &str,
@@ -1233,6 +1478,8 @@ fn int64_capability() {
 fn per_vertex_capability() {
     check_validation! {
             r#"
+            enable wgpu_per_vertex;
+
             @fragment
             fn fs_main(@location(0) @interpolate(per_vertex) v: array<f32, 3>) -> @location(0) vec4<f32> {
                 return vec4(v[0], v[1], v[2], 1.0);
@@ -1252,6 +1499,36 @@ fn per_vertex_capability() {
         },
     )
         }
+}
+
+#[test]
+fn linear_interpolation_capability() {
+    // Regression test for https://github.com/gfx-rs/wgpu/issues/9971: `@interpolate(linear)`
+    // has no GLSL ES equivalent, so it must be rejected during validation rather than
+    // silently passing and then failing in the GLSL backend at pipeline creation.
+    let source = r#"
+        @fragment
+        fn fs_main(@location(0) @interpolate(linear) v: f32) -> @location(0) vec4<f32> {
+            return vec4(v, 0.0, 0.0, 1.0);
+        }
+    "#;
+
+    check_one_validation! {
+        source,
+        Err(naga::valid::ValidationError::EntryPoint {
+            stage: naga::ShaderStage::Fragment,
+            source: valid::EntryPointError::Argument(
+                0,
+                valid::VaryingError::UnsupportedCapability(Capabilities::LINEAR_INTERPOLATION),
+            ),
+            ..
+        })
+    }
+
+    no_validation_error(
+        source,
+        Capabilities::default() | Capabilities::LINEAR_INTERPOLATION,
+    );
 }
 
 #[test]
@@ -1374,39 +1651,162 @@ fn float16_capability_and_enable() {
             ..
         })
     }
+}
 
-    // Functions that operate on `f16`-precision values stored in `f32`s.
-    check_validation! {
-        "fn foo() -> f32 { return quantizeToF16(1.0f); }",
-        "fn foo() -> u32 { return pack2x16float(vec2(1.0f, 2.0f)); }",
-        "fn foo() -> vec2<f32> { return unpack2x16float(0x7c007c00); }":
+#[test]
+fn int16_capability_and_enable() {
+    // A zero value expression
+    check_extension_validation! {
+        Capabilities::SHADER_INT16,
+        r#"fn foo() {
+            let a = u16();
+        }
+        "#,
+        r#"error: the `wgpu_int16` enable extension is not enabled
+  ┌─ wgsl:2:21
+  │
+2 │             let a = u16();
+  │                     ^^^ the `wgpu_int16` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_int16;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::Type {
+            source: naga::valid::TypeError::WidthError(naga::valid::WidthError::MissingCapability { flag: "SHADER_INT16", .. }),
+            ..
+        })
+    }
+
+    // Literals (via constructor)
+    check_extension_validation! {
+        Capabilities::SHADER_INT16,
+        r#"fn foo() {
+            let a = u16(1);
+        }
+        "#,
+        r#"error: the `wgpu_int16` enable extension is not enabled
+  ┌─ wgsl:2:21
+  │
+2 │             let a = u16(1);
+  │                     ^^^ the `wgpu_int16` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_int16;` at the top of the shader, before any other items.
+
+"#,
         Err(naga::valid::ValidationError::Function {
             source: naga::valid::FunctionError::Expression {
-                source: naga::valid::ExpressionError::MissingCapabilities(Capabilities::SHADER_FLOAT16_IN_FLOAT32),
+                source: naga::valid::ExpressionError::Literal(
+                    naga::valid::LiteralError::Width(
+                        naga::valid::WidthError::MissingCapability { flag: "SHADER_INT16", .. }
+                    )
+                ),
                 ..
             },
+            ..
+        })
+    }
+
+    // `u16`-typed declarations
+    check_extension_validation! {
+        Capabilities::SHADER_INT16,
+        "var input: u16;",
+        r#"error: the `wgpu_int16` enable extension is not enabled
+  ┌─ wgsl:1:12
+  │
+1 │ var input: u16;
+  │            ^^^ the `wgpu_int16` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_int16;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::Type {
+            source: naga::valid::TypeError::WidthError(naga::valid::WidthError::MissingCapability { flag: "SHADER_INT16", .. }),
+            ..
+        })
+    }
+
+    // `i16`-typed declarations
+    check_extension_validation! {
+        Capabilities::SHADER_INT16,
+        "var input: i16;",
+        r#"error: the `wgpu_int16` enable extension is not enabled
+  ┌─ wgsl:1:12
+  │
+1 │ var input: i16;
+  │            ^^^ the `wgpu_int16` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_int16;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::Type {
+            source: naga::valid::TypeError::WidthError(naga::valid::WidthError::MissingCapability { flag: "SHADER_INT16", .. }),
             ..
         })
     }
 }
 
 #[test]
-fn float16_in_immediate() {
+fn int16_in_atomic() {
     check_validation! {
-        "enable f16; var<immediate> input: f16;",
-        "enable f16; var<immediate> input: vec2<f16>;",
-        "enable f16; var<immediate> input: mat4x4<f16>;",
-        "enable f16; struct S { a: f16 }; var<immediate> input: S;",
-        "enable f16; struct S1 { a: f16 }; struct S2 { a : S1 } var<immediate> input: S2;":
-        Err(naga::valid::ValidationError::GlobalVariable {
-            source: naga::valid::GlobalVariableError::InvalidImmediateType(
-                naga::valid::ImmediateError::InvalidScalar(
-                    naga::Scalar::F16
-                )
+        "enable wgpu_int16; @group(0) @binding(0) var<storage> a: atomic<u16>;",
+        "enable wgpu_int16; @group(0) @binding(0) var<storage> a: atomic<i16>;":
+        Err(naga::valid::ValidationError::Type {
+            source: naga::valid::TypeError::InvalidAtomicWidth(_, 2),
+            ..
+        }),
+        naga::valid::Capabilities::SHADER_INT16
+    }
+}
+
+#[test]
+fn int16_subgroup_bitwise_rejected() {
+    check_validation! {
+        "enable wgpu_int16; @compute @workgroup_size(1) fn main() { var v = i16(1); v = subgroupAnd(v); }",
+        "enable wgpu_int16; @compute @workgroup_size(1) fn main() { var v = i16(1); v = subgroupOr(v); }",
+        "enable wgpu_int16; @compute @workgroup_size(1) fn main() { var v = i16(1); v = subgroupXor(v); }",
+        "enable wgpu_int16; @compute @workgroup_size(1) fn main() { var v = u16(1); v = subgroupAnd(v); }":
+        Err(naga::valid::ValidationError::EntryPoint {
+            source: naga::valid::EntryPointError::Function(
+                naga::valid::FunctionError::InvalidSubgroup(
+                    naga::valid::SubgroupError::InvalidOperand(_),
+                ),
             ),
             ..
         }),
-        naga::valid::Capabilities::SHADER_FLOAT16 | naga::valid::Capabilities::IMMEDIATES
+        naga::valid::Capabilities::SHADER_INT16 | naga::valid::Capabilities::SUBGROUP
+    }
+}
+
+#[test]
+fn int16_in_immediate() {
+    check_validation! {
+        "enable wgpu_int16; var<immediate> input: i16;",
+        "enable wgpu_int16; var<immediate> input: u16;",
+        "enable wgpu_int16; var<immediate> input: vec2<i16>;",
+        "enable wgpu_int16; struct S { a: u16 }; var<immediate> input: S;":
+        Err(naga::valid::ValidationError::GlobalVariable {
+            source: naga::valid::GlobalVariableError::InvalidImmediateType(
+                naga::valid::ImmediateError::InvalidScalar(_)
+            ),
+            ..
+        }),
+        naga::valid::Capabilities::SHADER_INT16 | naga::valid::Capabilities::IMMEDIATES
+    }
+}
+
+#[test]
+fn array_in_immediate() {
+    check_validation! {
+        "var<immediate> input: array<u32, 4>;",
+        "var<immediate> input: array<u32>;",
+        "struct S { a: array<u32, 4> }; var<immediate> input: S;":
+        Err(naga::valid::ValidationError::GlobalVariable {
+            source: naga::valid::GlobalVariableError::InvalidImmediateType(
+                naga::valid::ImmediateError::InvalidArray
+            ),
+            ..
+        }),
+        naga::valid::Capabilities::IMMEDIATES
     }
 }
 
@@ -1618,25 +2018,27 @@ fn struct_type_mismatch_in_let_decl() {
 
 #[test]
 fn struct_type_mismatch_in_return_value() {
-    check_validation!(
+    check(
         "
         struct Foo { a: u32 };
         struct Bar { a: u32 };
         fn bar() -> Bar {
             return Foo(1);
         }
-        ":
-        Err(naga::valid::ValidationError::Function {
-            handle: _,
-            name: function_name,
-            source: naga::valid::FunctionError::InvalidReturnType { .. }
-        }) if function_name == "bar"
+        ",
+        r#"error: expected `Bar`, found `Foo`
+  ┌─ wgsl:5:20
+  │
+5 │             return Foo(1);
+  │                    ^^^^^^ this expression has type `Foo`
+
+"#,
     );
 }
 
 #[test]
 fn struct_type_mismatch_in_argument() {
-    check_validation!(
+    check(
         "
         struct Foo { a: u32 };
         struct Bar { a: u32 };
@@ -1644,17 +2046,56 @@ fn struct_type_mismatch_in_argument() {
         fn main() {
             bar(Foo(1));
         }
-        ":
-        Err(naga::valid::ValidationError::Function {
-            name: function_name,
-            source: naga::valid::FunctionError::InvalidCall {
-                function: _,
-                error: naga::valid::CallError::ArgumentType { index, .. },
-            },
-            ..
-        })
-        // The validation error is reported at the call, i.e., in `main`
-        if function_name == "main" && *index == 0
+        ",
+        r#"error: expected `Bar`, found `Foo`
+  ┌─ wgsl:6:17
+  │
+6 │             bar(Foo(1));
+  │                 ^^^^^^ this expression has type `Foo`
+
+"#,
+    );
+}
+
+/// Regression test for <https://github.com/gfx-rs/wgpu/issues/7419>: a
+/// constructor component of the wrong concrete type used to be reported by the
+/// IR validator as `Composing 0's component type is not expected`.
+#[test]
+fn type_mismatch_in_composite_constructor() {
+    check(
+        "
+        fn main() {
+            var a = array<vec2<u32>, 2>(1u, 2u);
+        }
+        ",
+        r#"error: expected `vec2<u32>`, found `u32`
+  ┌─ wgsl:3:21
+  │
+3 │             var a = array<vec2<u32>, 2>(1u, 2u);
+  │                     ^^^^^^^^^^^^^^^^^^^ ^^ this expression has type `u32`
+  │                     │                    
+  │                     a value of type `vec2<u32>` is required here
+
+"#,
+    );
+
+    check(
+        "
+        struct S { inner: array<u32, 4> }
+        fn main() {
+            var s = S(1u);
+        }
+        ",
+        r#"error: expected `array<u32, 4>`, found `u32`
+  ┌─ wgsl:2:9
+  │
+2 │         struct S { inner: array<u32, 4> }
+  │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ a value of type `array<u32, 4>` is required here
+3 │         fn main() {
+4 │             var s = S(1u);
+  │                       ^^ this expression has type `u32`
+
+"#,
     );
 }
 
@@ -1792,7 +2233,7 @@ fn invalid_functions() {
         if function_name == "return_pointer"
     }
 
-    check_validation! {
+    check_error_matches(
         "
         struct Atom {
             a: atomic<u32>
@@ -1803,25 +2244,86 @@ fn invalid_functions() {
         fn return_atomic() -> Atom {
            return atom;
         }
-        ":
-        Err(naga::valid::ValidationError::Function {
-            name: function_name,
-            source: naga::valid::FunctionError::NonConstructibleReturnType,
-            ..
-        })
-        if function_name == "return_atomic"
-    }
+        ",
+        "direct access to atomic variable is not allowed",
+    );
+}
+
+/// Regression test for <https://github.com/gfx-rs/wgpu/issues/10046>.
+///
+/// Loading a value whose type contains an atomic, even nested inside a
+/// struct or array, must be rejected by the front end. It used to reach the
+/// backends, where the HLSL writer panicked.
+#[test]
+fn load_type_containing_atomic() {
+    check(
+        "
+        struct Inner { a: atomic<u32> }
+        struct Outer { inner: Inner }
+        @group(0) @binding(0) var<storage, read_write> s: Outer;
+        fn f() {
+            let x = s;
+        }
+        ",
+        r#"error: direct access to atomic variable is not allowed
+  ┌─ wgsl:6:21
+  │
+6 │             let x = s;
+  │                     ^ atomic variables cannot be accessed directly; use atomic built-in functions
+
+"#,
+    );
+
+    check_error_matches(
+        "
+        struct S { a: atomic<u32> }
+        @group(0) @binding(0) var<storage, read_write> s: S;
+        fn f() {
+            _ = s;
+        }
+        ",
+        "direct access to atomic variable is not allowed",
+    );
+
+    check_error_matches(
+        "
+        struct S { a: array<atomic<u32>, 2> }
+        @group(0) @binding(0) var<storage, read_write> s: S;
+        fn f() {
+            let x = s.a;
+        }
+        ",
+        "direct access to atomic variable is not allowed",
+    );
+
+    // Accessing the atomic through the built-in functions is still fine.
+    check_success(
+        "
+        struct Inner { a: atomic<u32> }
+        struct Outer { inner: Inner, arr: array<atomic<u32>, 2> }
+        @group(0) @binding(0) var<storage, read_write> s: Outer;
+        fn f() -> u32 {
+            atomicStore(&s.inner.a, 1u);
+            atomicAdd(&s.arr[1], 1u);
+            let p = &s.inner;
+            return atomicLoad(&(*p).a);
+        }
+        ",
+    );
 }
 
 #[test]
 fn invalid_return_type() {
-    check_validation! {
-        "fn invalid_return_type() -> i32 { return 0u; }":
-        Err(naga::valid::ValidationError::Function {
-            source: naga::valid::FunctionError::InvalidReturnType { .. },
-            ..
-        })
-    };
+    check(
+        "fn invalid_return_type() -> i32 { return 0u; }",
+        r#"error: expected `i32`, found `u32`
+  ┌─ wgsl:1:42
+  │
+1 │ fn invalid_return_type() -> i32 { return 0u; }
+  │                                          ^^ this expression has type `u32`
+
+"#,
+    );
 }
 
 #[test]
@@ -2541,6 +3043,80 @@ error: type mismatch for reject and accept values in `select` call
 
 ",
         ),
+        (
+            "
+        const cond: array<u32, 4> = array<u32, 4>();
+        @compute @workgroup_size(1, 1)
+        fn main() {
+            // Bad: `cond` is an `array`, not a `bool` or a `vecN<bool>`.
+            _ = select(vec4(0u), vec4(1u), cond);
+        }
+        ",
+            "\
+error: Expected boolean vector for condition arg., got something else
+  ┌─ wgsl:6:17
+  │
+6 │             _ = select(vec4(0u), vec4(1u), cond);
+  │                 ^^^^^^ see msg
+
+",
+        ),
+        (
+            "
+        struct S { member: bool }
+        const cond: S = S(true);
+        @compute @workgroup_size(1, 1)
+        fn main() {
+            // Bad: `cond` is a `struct`, not a `bool` or a `vecN<bool>`.
+            _ = select(vec2(0u), vec2(1u), cond);
+        }
+        ",
+            "\
+error: Expected boolean vector for condition arg., got something else
+  ┌─ wgsl:7:17
+  │
+7 │             _ = select(vec2(0u), vec2(1u), cond);
+  │                 ^^^^^^ see msg
+
+",
+        ),
+        (
+            "
+        @compute @workgroup_size(1, 1)
+        fn main() {
+            // Bad: the condition is a matrix, not a `bool` or a `vecN<bool>`.
+            _ = select(vec2(0.0f), vec2(1.0f), mat2x2f(1, 1, 1, 1));
+        }
+        ",
+            "\
+error: Expected boolean vector for condition arg., got something else
+  ┌─ wgsl:5:17
+  │
+5 │             _ = select(vec2(0.0f), vec2(1.0f), mat2x2f(1, 1, 1, 1));
+  │                 ^^^^^^ see msg
+
+",
+        ),
+        (
+            "
+        const values: array<i32, 4> = array<i32, 4>(1, 2, 3, 4);
+        @compute @workgroup_size(1, 1)
+        fn main() {
+            // Bad: `array` reject and accept values, even as const-expressions.
+            _ = select(values, values, true);
+        }
+        ",
+            "\
+error: unexpected argument type for `select` call
+  ┌─ wgsl:6:24
+  │
+6 │             _ = select(values, values, true);
+  │                        ^^^^^^ this value of type `array<i32, 4>`
+  │
+  = note: expected a scalar or a `vecN` of scalars
+
+",
+        ),
     ];
 
     for (input, snapshot) in snapshots {
@@ -3157,6 +3733,27 @@ struct S {
 }
 
 #[test]
+fn global_var_must_use() {
+    check(
+        r#"
+@must_use
+@group(0)
+@binding(0)
+var<storage> x : array<u32>;
+"#,
+        r#"error: attribute `@must_use` is only valid on function declarations
+  ┌─ wgsl:2:2
+  │
+2 │ @must_use
+  │  ^^^^^^^^
+  │
+  = note: place `@must_use` on a function declaration with a return type
+
+"#,
+    )
+}
+
+#[test]
 fn function_param_redefinition_as_param() {
     check(
         "
@@ -3294,7 +3891,8 @@ fn global_initialization_type_mismatch() {
 #[test]
 fn binding_array_local() {
     check_validation! {
-        "fn f() { var x: binding_array<sampler, 4>; }":
+        "enable wgpu_binding_array;
+         fn f() { var x: binding_array<sampler, 4>; }":
         Err(_)
     }
 }
@@ -3302,7 +3900,8 @@ fn binding_array_local() {
 #[test]
 fn binding_array_private() {
     check_validation! {
-        "var<private> x: binding_array<sampler, 4>;":
+        "enable wgpu_binding_array;
+         var<private> x: binding_array<sampler, 4>;":
         Err(_)
     }
 }
@@ -3310,7 +3909,8 @@ fn binding_array_private() {
 #[test]
 fn binding_array_non_struct() {
     check_validation! {
-        "var<storage> x: binding_array<i32, 4>;":
+        "enable wgpu_binding_array;
+         var<storage> x: binding_array<i32, 4>;":
         Err(naga::valid::ValidationError::Type {
             source: naga::valid::TypeError::BindingArrayBaseTypeNotStruct(_),
             ..
@@ -3320,6 +3920,7 @@ fn binding_array_non_struct() {
     check_validation! {
         r#"
             enable wgpu_ray_query;
+            enable wgpu_binding_array;
             @group(0) @binding(0)
             var<storage> ray_query_array: binding_array<ray_query, 10>;
         "#:
@@ -3743,6 +4344,37 @@ fn const_assert_must_be_bool() {
 }
 
 #[test]
+fn const_assert_must_be_bool_composite() {
+    check(
+        "
+            const_assert(vec2i());
+        ",
+        r###"error: must be a const-expression that resolves to a `bool`
+  ┌─ wgsl:2:26
+  │
+2 │             const_assert(vec2i());
+  │                          ^^^^^^^ must resolve to `bool`
+
+"###,
+    );
+
+    check(
+        "
+            fn foo() {
+                const_assert vec2(true, false);
+            }
+        ",
+        r###"error: must be a const-expression that resolves to a `bool`
+  ┌─ wgsl:3:30
+  │
+3 │                 const_assert vec2(true, false);
+  │                              ^^^^^^^^^^^^^^^^^ must resolve to `bool`
+
+"###,
+    );
+}
+
+#[test]
 fn const_assert_failed() {
     check(
         "
@@ -3865,9 +4497,10 @@ fn vector_logical_ops() {
 #[test]
 fn issue7165() {
     // Regression test for https://github.com/gfx-rs/wgpu/issues/7165
+    // Any shader that parses but fails validation with a span will do.
     let shader = "
-        struct Struct { a: u32 }
-        fn invalid_return_type(a: Struct) -> i32 { return a; }
+        struct Atom { a: atomic<u32> }
+        fn non_constructible_return_type(a: Atom) -> Atom { return a; }
     ";
 
     // We need the span for the error, so have to invoke manually.
@@ -4110,6 +4743,187 @@ fn const_eval_value_errors() {
     assert!(variant("f32(abs(1))").is_ok());
     assert!(variant("f32(abs(-9223372036854775807))").is_ok());
     assert!(variant("f32(abs(-9223372036854775807 - 1))").is_ok());
+}
+
+/// Constant evaluation of `extractBits`.
+///
+/// <https://www.w3.org/TR/WGSL/#extractBits-signed-builtin>
+#[test]
+fn const_eval_extract_bits() {
+    check_success(
+        "
+        // Unsigned: the bits above the field are zero.
+        const_assert extractBits(0x12345678u, 8u, 8u) == 0x56u;
+        const_assert extractBits(0xf0000000u, 28u, 4u) == 0xfu;
+        const_assert extractBits(0x80000000u, 31u, 1u) == 1u;
+
+        // Signed: the bits above the field copy the top bit of the field.
+        const_assert extractBits(0x12345678i, 8u, 8u) == 0x56i;
+        const_assert extractBits(8i, 3u, 1u) == -1i;
+        const_assert extractBits(0x70000000i, 28u, 4u) == 7i;
+
+        // A `count` of zero yields zero, and covering the full width is the identity.
+        const_assert extractBits(0xffffffffu, 0u, 0u) == 0u;
+        const_assert extractBits(0xffffffffu, 32u, 0u) == 0u;
+        const_assert extractBits(0x12345678u, 0u, 32u) == 0x12345678u;
+        const_assert extractBits(-1i, 0u, 32u) == -1i;
+
+        // Component-wise on vectors.
+        const_assert all(extractBits(vec2(0x12345678u, 0xf0f0f0f0u), 4u, 8u) == vec2(0x67u, 0xfu));
+        const_assert all(extractBits(vec3(8i, 0i, -1i), 3u, 1u) == vec3(-1i, 0i, -1i));
+        ",
+    );
+}
+
+/// Constant evaluation of `insertBits`.
+///
+/// <https://www.w3.org/TR/WGSL/#insertBits-builtin>
+#[test]
+fn const_eval_insert_bits() {
+    check_success(
+        "
+        // Only bits `offset..offset + count` change, and only the low `count`
+        // bits of `newbits` are read.
+        const_assert insertBits(0x12345678u, 0xffu, 8u, 8u) == 0x1234ff78u;
+        const_assert insertBits(0x12345678u, 0xabcdu, 8u, 8u) == 0x1234cd78u;
+        const_assert insertBits(0u, 1u, 31u, 1u) == 0x80000000u;
+        const_assert insertBits(0i, -1i, 31u, 1u) == -2147483647i - 1i;
+        const_assert insertBits(-1i, 0i, 0u, 31u) == -2147483647i - 1i;
+
+        // A `count` of zero leaves `e` untouched, and covering the full width
+        // replaces it entirely.
+        const_assert insertBits(0x12345678u, 0xffffffffu, 0u, 0u) == 0x12345678u;
+        const_assert insertBits(0x12345678u, 0xffffffffu, 32u, 0u) == 0x12345678u;
+        const_assert insertBits(0x12345678u, 0xdeadbeefu, 0u, 32u) == 0xdeadbeefu;
+
+        // Component-wise on vectors.
+        const_assert all(insertBits(vec2(0u, 0u), vec2(0xfu, 0x3u), 4u, 4u) == vec2(0xf0u, 0x30u));
+        ",
+    );
+}
+
+/// Constant evaluation of `faceForward`, `reflect` and `refract`.
+///
+/// The values below are chosen so that every `f32` result doesn't round.
+#[test]
+fn const_eval_geometry() {
+    check_success(
+        "
+        // faceForward returns `e1` when `dot(e2, e3)` is negative and `-e1`
+        // otherwise, including when the dot product is exactly zero.
+        const_assert all(faceForward(vec2(1.0, 2.0), vec2(-1.0, 0.0), vec2(1.0, 0.0)) == vec2(1.0, 2.0));
+        const_assert all(faceForward(vec2(1.0, 2.0), vec2(1.0, 0.0), vec2(1.0, 0.0)) == vec2(-1.0, -2.0));
+        const_assert all(faceForward(vec2(1.0, 2.0), vec2(0.0, 1.0), vec2(1.0, 0.0)) == vec2(-1.0, -2.0));
+        const_assert all(faceForward(vec3(1.0, 2.0, 3.0), vec3(-1.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0)) == vec3(1.0, 2.0, 3.0));
+
+        // reflect is `e1 - 2 * dot(e2, e1) * e2`. A surface parallel to the
+        // incident vector leaves it alone.
+        const_assert all(reflect(vec2(1.0, -1.0), vec2(0.0, 1.0)) == vec2(1.0, 1.0));
+        const_assert all(reflect(vec2(1.0, 0.0), vec2(1.0, 0.0)) == vec2(-1.0, 0.0));
+        const_assert all(reflect(vec2(1.0, 0.0), vec2(0.0, 1.0)) == vec2(1.0, 0.0));
+        const_assert all(reflect(vec3(1.0, -1.0, 0.0), vec3(0.0, 1.0, 0.0)) == vec3(1.0, 1.0, 0.0));
+
+        // refract transmits the vector when `k` is non-negative.
+        const_assert all(refract(vec2(0.0, -1.0), vec2(0.0, 1.0), 1.0) == vec2(0.0, -1.0));
+        const_assert all(refract(vec2(0.5, -0.5), vec2(0.0, 1.0), 1.0) == vec2(0.5, -0.5));
+        const_assert all(refract(vec2(0.5, -0.5), vec2(0.0, -1.0), 1.0) == vec2(0.5, 0.5));
+        const_assert all(refract(vec2(0.0, -1.0), vec2(0.0, 1.0), 0.5) == vec2(0.0, -1.0));
+
+        // Under total internal reflection it returns the zero vector instead.
+        const_assert all(refract(vec2(0.8, -0.6), vec2(0.0, 1.0), 2.0) == vec2(0.0, 0.0));
+        const_assert all(refract(vec3(0.8, -0.6, 0.0), vec3(0.0, 1.0, 0.0), 2.0) == vec3(0.0, 0.0, 0.0));
+        ",
+    );
+}
+
+/// A dot product that overflows will cause a shader creation error.
+/// No resulting to infinity.
+#[test]
+fn const_eval_geometry_overflow() {
+    for expr in [
+        "faceForward(vec2(1.0, 0.0), vec2(3.4e38, 0.0), vec2(3.4e38, 0.0))",
+        "reflect(vec2(1.0, 0.0), vec2(3.4e38, 0.0))",
+        "refract(vec2(1.0, 0.0), vec2(3.4e38, 0.0), 1.0)",
+    ] {
+        let input = format!("const x = {expr};");
+        let result = naga::front::wgsl::parse_str(&input);
+        assert!(
+            result.is_err(),
+            "expected `{expr}` to overflow, got {result:#?}"
+        );
+    }
+}
+
+/// offset + count  past the width of the operand is an error w shader creation
+/// when both are const expressions.
+#[test]
+fn bitfield_range_too_large() {
+    check_error_matches(
+        "const x = extractBits(0u, 30u, 8u);",
+        "`offset` + `count` must be at most 32",
+    );
+    check_error_matches(
+        "const x = extractBits(0u, 33u, 0u);",
+        "`offset` + `count` must be at most 32",
+    );
+    check_error_matches(
+        "const x = insertBits(0i, 0i, 1u, 32u);",
+        "`offset` + `count` must be at most 32",
+    );
+    check_error_matches(
+        "const x = insertBits(vec2(0u), vec2(0u), 4294967295u, 4294967295u);",
+        "`offset` + `count` must be at most 32",
+    );
+}
+
+/// Same as above
+/// offset + count  past the width of the operand is an error w shader creation
+/// when both are const expressions.
+/// Even if the operand is not.
+///
+/// <https://github.com/gfx-rs/wgpu/issues/9152>
+#[test]
+fn bitfield_range_too_large_partially_const() {
+    // The operand is a function parameter, so these calls never reach constant
+    // evaluation at all.
+    check_error_matches(
+        "fn f(e: u32) -> u32 { return extractBits(e, 30u, 8u); }",
+        "`offset` + `count` must be at most 32",
+    );
+    check_error_matches(
+        "fn f(e: i32) -> i32 { return extractBits(e, 30u, 8u); }",
+        "`offset` + `count` must be at most 32",
+    );
+    check_error_matches(
+        "fn f(e: vec2<u32>) -> vec2<u32> { return extractBits(e, 30u, 8u); }",
+        "`offset` + `count` must be at most 32",
+    );
+    check_error_matches(
+        "fn f(e: u32, n: u32) -> u32 { return insertBits(e, n, 30u, 8u); }",
+        "`offset` + `count` must be at most 32",
+    );
+
+    // `offset` and `count` are const expressions here too, just not literals.
+    check_error_matches(
+        "const OFFSET = 30u;
+         fn f(e: u32) -> u32 { return extractBits(e, OFFSET, 8u); }",
+        "`offset` + `count` must be at most 32",
+    );
+
+    // In range, so these are all fine.
+    check_success("fn f(e: u32) -> u32 { return extractBits(e, 8u, 8u); }");
+    check_success("fn f(e: u32) -> u32 { return extractBits(e, 0u, 32u); }");
+    check_success("fn f(e: u32) -> u32 { return extractBits(e, 32u, 0u); }");
+    check_success("fn f(e: u32, n: u32) -> u32 { return insertBits(e, n, 24u, 8u); }");
+
+    // Nothing to check when `offset` and `count` are not const expressions.
+    check_success("fn f(e: u32, o: u32, c: u32) -> u32 { return extractBits(e, o, c); }");
+
+    // An out-of-range override expression is a pipeline creation error.
+    check_success(
+        "override o: u32;
+         fn f(e: u32) -> u32 { return extractBits(e, o, 40u); }",
+    );
 }
 
 #[test]
@@ -4396,7 +5210,7 @@ fn max_type_size_large_array() {
     // The total size of an array is not resolved until validation. Type aliases
     // don't get spans so the error isn't very helpful.
     check_validation! {
-        "alias LargeArray = array<u32, (1 << 28) + 1>;":
+        "alias LargeArray = array<u32, 1 << 29>;":
         Err(naga::valid::ValidationError::Layouter(
                 naga::proc::LayoutError {
                     inner: naga::proc::LayoutErrorInner::TooLarge,
@@ -4412,9 +5226,9 @@ fn max_type_size_array_of_arrays() {
     // during lowering. Anonymous types don't get spans so this error isn't very
     // helpful.
     check(
-        "alias ArrayOfArrays = array<array<u32, (1 << 28) + 1>, 22>;",
+        "alias ArrayOfArrays = array<array<u32, 1 << 29>, 22>;",
         r#"error: type is too large
- = note: the maximum size is 1073741824 bytes
+ = note: the maximum size is 2147483647 bytes
 
 "#,
     );
@@ -4441,7 +5255,7 @@ fn max_type_size_override_array() {
         .validate(&module)
         .expect("module should validate");
 
-    let overrides = hashbrown::HashMap::from([(String::from("SIZE"), f64::from((1 << 28) + 1))]);
+    let overrides = hashbrown::HashMap::from([(String::from("SIZE"), f64::from(1 << 29))]);
     let err = naga::back::pipeline_constants::process_overrides(&module, &info, None, &overrides)
         .unwrap_err();
     let naga::back::pipeline_constants::PipelineConstantError::ValidationError(err) = err else {
@@ -4463,16 +5277,16 @@ fn max_type_size_array_in_struct() {
     check(
         r#"
             struct ContainsLargeArray {
-                arr: array<u32, (1 << 28) + 1>,
+                arr: array<u32, 1 << 29>,
             }
         "#,
         r#"error: struct member is too large
   ┌─ wgsl:3:17
   │
-3 │                 arr: array<u32, (1 << 28) + 1>,
+3 │                 arr: array<u32, 1 << 29>,
   │                 ^^^ this member exceeds the maximum size
   │
-  = note: the maximum size is 1073741824 bytes
+  = note: the maximum size is 2147483647 bytes
 
 "#,
     );
@@ -4485,20 +5299,20 @@ fn max_type_size_two_arrays_in_struct() {
     check(
         r#"
             struct TwoArrays {
-                arr1: array<u32, 1 << 27>,
-                arr2: array<u32, (1 << 27) + 1>,
+                arr1: array<u32, 1 << 28>,
+                arr2: array<u32, 1 << 28>,
             }
         "#,
         "error: type is too large
   ┌─ wgsl:2:13
   │\x20\x20
 2 │ ╭             struct TwoArrays {
-3 │ │                 arr1: array<u32, 1 << 27>,
-4 │ │                 arr2: array<u32, (1 << 27) + 1>,
+3 │ │                 arr1: array<u32, 1 << 28>,
+4 │ │                 arr2: array<u32, 1 << 28>,
 5 │ │             }
   │ ╰─────────────^ this type exceeds the maximum size
   │\x20\x20
-  = note: the maximum size is 1073741824 bytes
+  = note: the maximum size is 2147483647 bytes
 
 ",
     );
@@ -4513,7 +5327,7 @@ fn max_type_size_array_of_structs() {
             struct NotVeryBigStruct {
                 data: u32,
             }
-            alias BigArrayOfStructs = array<NotVeryBigStruct, (1 << 28) + 1>;
+            alias BigArrayOfStructs = array<NotVeryBigStruct, 1 << 29>;
         "#:
         Err(naga::valid::ValidationError::Layouter(
                 naga::proc::LayoutError {
@@ -4522,6 +5336,77 @@ fn max_type_size_array_of_structs() {
                 }
         ))
     }
+}
+
+#[test]
+fn max_type_size_array_constructor_with_oversize_type() {
+    // An `array(...)` constructor expression invokes the layouter to compute
+    // the stride of the constructed array. If a previously declared type is
+    // oversize, the layouter encounters it and the error must be reported
+    // rather than panicking.
+    //
+    // Regression test for <https://github.com/gfx-rs/wgpu/issues/9440>.
+    check(
+        r#"
+            var<workgroup> big: array<u32, 1 << 29>;
+            const A = array(1);
+        "#,
+        r#"error: type is too large
+ = note: the maximum size is 2147483647 bytes
+
+"#,
+    );
+}
+
+#[test]
+fn array_constructor_element_limit() {
+    for (typed, len, success) in [
+        (true, 2047, true),
+        (false, 2047, true),
+        (true, 2048, false),
+        (false, 2048, false),
+    ] {
+        let ty = if typed {
+            format!("<i32, {len}>")
+        } else {
+            String::new()
+        };
+        let input = format!(
+            "fn f() {{ let a = array{ty}({}); }}",
+            core::iter::repeat_n("0", len)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if success {
+            check_success(&input);
+        } else {
+            check_error_matches(&input, "maximum of 2047 elements");
+        }
+    }
+}
+
+#[test]
+fn max_type_size_concretize_with_oversize_type() {
+    // Concretizing an abstract array (here, indexing it with a non-constant
+    // index forces concretization to a concrete element type) invokes the
+    // layouter to compute the new array's stride. If a previously declared
+    // type is oversize, the layouter encounters it and the error must be
+    // reported rather than panicking.
+    //
+    // Regression test for <https://github.com/gfx-rs/wgpu/issues/9440>.
+    check(
+        r#"
+            const a = array(0.);
+            var<workgroup> big: array<u32, 1 << 29>;
+            fn main(i: u32) {
+                let x = a[i];
+            }
+        "#,
+        r#"error: type is too large
+ = note: the maximum size is 2147483647 bytes
+
+"#,
+    );
 }
 
 #[test]
@@ -4550,6 +5435,32 @@ fn enumerant_with_template_parameters() {
 
 ",
     );
+}
+
+/// Regression test: arguments to `rayQuery` builtins that are lowered to statements must be
+/// covered by an `Emit` that comes *before* the statement. Previously,
+/// `rayQueryGenerateIntersection` did not flush the pending `Emit` range, so an argument such as
+/// `s.t` (an `AccessIndex` expression) was only emitted after the statement that used it.
+#[test]
+fn ray_query_statement_arguments_are_emitted_first() {
+    check_validation! {
+        r#"
+            enable wgpu_ray_query;
+
+            struct Candidate {
+                t: f32,
+            }
+
+            fn generate(candidate: Candidate) {
+                var rq: ray_query;
+                while rayQueryProceed(&rq) {
+                    rayQueryGenerateIntersection(&rq, candidate.t);
+                }
+            }
+        "#:
+        Ok(_),
+        Capabilities::RAY_QUERY
+    }
 }
 
 #[test]
@@ -4671,9 +5582,165 @@ fn ray_query_vertex_return_enable_extension() {
 }
 
 #[test]
+fn binding_array_enable_extension() {
+    //buffers
+
+    check_extension_validation!(
+        Capabilities::BUFFER_BINDING_ARRAY,
+        r#"struct UniformBuffer { data: u32 }
+@group(0) @binding(0)
+var<uniform> uniform_array: binding_array<UniformBuffer, 5>;"#,
+        r#"error: the `wgpu_binding_array` enable extension is not enabled
+  ┌─ wgsl:3:29
+  │
+3 │ var<uniform> uniform_array: binding_array<UniformBuffer, 5>;
+  │                             ^^^^^^^^^^^^^ the `wgpu_binding_array` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_binding_array;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::GlobalVariable {
+            source: naga::valid::GlobalVariableError::UnsupportedCapability(
+                Capabilities::BUFFER_BINDING_ARRAY
+            ),
+            ..
+        })
+    );
+
+    check_extension_validation!(
+        Capabilities::STORAGE_BUFFER_BINDING_ARRAY,
+        r#"struct Buffer { data: u32 }
+@group(0) @binding(0)
+var<storage, read> storage_array: binding_array<Buffer, 5>;"#,
+        r#"error: the `wgpu_binding_array` enable extension is not enabled
+  ┌─ wgsl:3:35
+  │
+3 │ var<storage, read> storage_array: binding_array<Buffer, 5>;
+  │                                   ^^^^^^^^^^^^^ the `wgpu_binding_array` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_binding_array;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::GlobalVariable {
+            source: naga::valid::GlobalVariableError::UnsupportedCapability(
+                Capabilities::STORAGE_BUFFER_BINDING_ARRAY
+            ),
+            ..
+        })
+    );
+
+    //textures and samplers
+    check_extension_validation!(
+        Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY,
+        r#"@group(0) @binding(0)
+        var texture_array_unbounded: binding_array<texture_2d<f32>>;"#,
+        r#"error: the `wgpu_binding_array` enable extension is not enabled
+  ┌─ wgsl:2:38
+  │
+2 │         var texture_array_unbounded: binding_array<texture_2d<f32>>;
+  │                                      ^^^^^^^^^^^^^ the `wgpu_binding_array` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_binding_array;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::GlobalVariable {
+            source: naga::valid::GlobalVariableError::UnsupportedCapability(
+                Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+            ),
+            ..
+        })
+    );
+
+    check_extension_validation!(
+        Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY,
+        r#"@group(0) @binding(0)
+        var texture_array_bounded: binding_array<texture_2d<f32>, 5>;"#,
+        r#"error: the `wgpu_binding_array` enable extension is not enabled
+  ┌─ wgsl:2:36
+  │
+2 │         var texture_array_bounded: binding_array<texture_2d<f32>, 5>;
+  │                                    ^^^^^^^^^^^^^ the `wgpu_binding_array` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_binding_array;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::GlobalVariable {
+            source: naga::valid::GlobalVariableError::UnsupportedCapability(
+                Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+            ),
+            ..
+        })
+    );
+
+    check_extension_validation!(
+        Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY,
+        r#"@group(0) @binding(0)
+        var texture_array_2darray: binding_array<texture_2d_array<f32>, 5>;"#,
+        r#"error: the `wgpu_binding_array` enable extension is not enabled
+  ┌─ wgsl:2:36
+  │
+2 │         var texture_array_2darray: binding_array<texture_2d_array<f32>, 5>;
+  │                                    ^^^^^^^^^^^^^ the `wgpu_binding_array` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_binding_array;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::GlobalVariable {
+            source: naga::valid::GlobalVariableError::UnsupportedCapability(
+                Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+            ),
+            ..
+        })
+    );
+
+    check_extension_validation!(
+        Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY,
+        r#"@group(0) @binding(0)
+        var samp: binding_array<sampler, 5>;"#,
+        r#"error: the `wgpu_binding_array` enable extension is not enabled
+  ┌─ wgsl:2:19
+  │
+2 │         var samp: binding_array<sampler, 5>;
+  │                   ^^^^^^^^^^^^^ the `wgpu_binding_array` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_binding_array;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::GlobalVariable {
+            source: naga::valid::GlobalVariableError::UnsupportedCapability(
+                Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+            ),
+            ..
+        })
+    );
+
+    check_extension_validation!(
+        Capabilities::STORAGE_TEXTURE_BINDING_ARRAY,
+        r#"@group(0) @binding(0)
+        var texture_array_storage: binding_array<texture_storage_2d<rgba32float, write>, 5>;"#,
+        r#"error: the `wgpu_binding_array` enable extension is not enabled
+  ┌─ wgsl:2:36
+  │
+2 │         var texture_array_storage: binding_array<texture_storage_2d<rgba32float, write>, 5>;
+  │                                    ^^^^^^^^^^^^^ the `wgpu_binding_array` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_binding_array;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::GlobalVariable {
+            source: naga::valid::GlobalVariableError::UnsupportedCapability(
+                Capabilities::STORAGE_TEXTURE_BINDING_ARRAY
+            ),
+            ..
+        })
+    );
+}
+
+#[test]
 fn binding_array_requires_capability() {
     check_validation! {
         r#"
+            enable wgpu_binding_array;
             struct Buffer { data: u32 }
             @group(0) @binding(0)
             var<storage> storage_array: binding_array<Buffer, 10>;
@@ -4688,6 +5755,7 @@ fn binding_array_requires_capability() {
 
     check_validation! {
         r#"
+            enable wgpu_binding_array;
             struct Buffer { data: u32 }
             @group(0) @binding(0)
             var<uniform> uniform_array: binding_array<Buffer, 10>;
@@ -4702,6 +5770,7 @@ fn binding_array_requires_capability() {
 
     check_validation! {
         r#"
+            enable wgpu_binding_array;
             @group(0) @binding(0)
             var storage_texture_array: binding_array<texture_storage_2d<rgba8unorm, write>, 10>;
         "#:
@@ -4715,6 +5784,7 @@ fn binding_array_requires_capability() {
 
     check_validation! {
         r#"
+            enable wgpu_binding_array;
             @group(0) @binding(0)
             var sampled_texture_array: binding_array<texture_2d<f32>, 10>;
         "#:
@@ -4728,6 +5798,7 @@ fn binding_array_requires_capability() {
 
     check_validation! {
         r#"
+            enable wgpu_binding_array;
             @group(0) @binding(0)
             var sampler_array: binding_array<sampler, 10>;
         "#:
@@ -4742,6 +5813,7 @@ fn binding_array_requires_capability() {
     // Binding arrays of external textures are not yet supported.
     check_validation! {
         r#"
+            enable wgpu_binding_array;
             @group(0) @binding(0)
             var external_texture_array: binding_array<texture_external, 10>;
         "#:
@@ -4755,6 +5827,7 @@ fn binding_array_requires_capability() {
     // Binding arrays of acceleration structures require a capability.
     check_validation! {
         r#"
+            enable wgpu_binding_array;
             enable wgpu_ray_query;
             @group(0) @binding(0)
             var acc_struct_array: binding_array<acceleration_structure, 10>;
@@ -4958,6 +6031,181 @@ fn mesh_shader_enable_extension() {
     );
 }
 
+#[test]
+fn per_vertex_enable_extension() {
+    // `task_payload` address space
+    check_extension_validation!(
+        Capabilities::PER_VERTEX,
+        r#"@fragment
+fn fs_main(@location(0) @interpolate(per_vertex) v: array<f32, 3>) -> @location(0) vec4<f32> {
+    return vec4(v[0], v[1], v[2], 1.0);
+}
+
+        "#,
+        r#"error: the `wgpu_per_vertex` enable extension is not enabled
+  ┌─ wgsl:2:38
+  │
+2 │ fn fs_main(@location(0) @interpolate(per_vertex) v: array<f32, 3>) -> @location(0) vec4<f32> {
+  │                                      ^^^^^^^^^^ the `wgpu_per_vertex` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_per_vertex;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::EntryPoint {
+            source: naga::valid::EntryPointError::Argument(
+                0,
+                naga::valid::VaryingError::UnsupportedCapability(
+                    naga::valid::Capabilities::PER_VERTEX
+                )
+            ),
+            ..
+        })
+    );
+}
+
+#[test]
+fn debug_printf_enable_extension() {
+    check_extension_validation!(
+        Capabilities::DEBUG_PRINTF,
+        r#"@compute @workgroup_size(1)
+fn main() {
+    debugPrintf("debug value: %d", 1i);
+}
+
+        "#,
+        r#"error: the `wgpu_debug_printf` enable extension is not enabled
+  ┌─ wgsl:3:5
+  │
+3 │     debugPrintf("debug value: %d", 1i);
+  │     ^^^^^^^^^^^ the `wgpu_debug_printf` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_debug_printf;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::EntryPoint {
+            source: naga::valid::EntryPointError::Function(
+                naga::valid::FunctionError::MissingCapability(Capabilities::DEBUG_PRINTF)
+            ),
+            ..
+        })
+    );
+}
+
+#[test]
+fn debug_printf_rejects_string_literal_outside_call() {
+    check_error_matches(
+        r#"enable wgpu_debug_printf;
+
+@compute @workgroup_size(1)
+fn main() {
+    let _value = "not a debugPrintf format";
+}
+"#,
+        "String literals are only supported in debugPrintf",
+    );
+}
+
+#[test]
+fn debug_printf_rejects_non_literal_format() {
+    check_error_matches(
+        r#"enable wgpu_debug_printf;
+
+@compute @workgroup_size(1)
+fn main() {
+    debugPrintf(1i);
+}
+"#,
+        "debugPrintf's first argument must be a string literal",
+    );
+}
+
+#[test]
+fn debug_printf_rejects_vector_argument() {
+    check_validation! {
+        r#"enable wgpu_debug_printf;
+
+@compute @workgroup_size(1)
+fn main() {
+    debugPrintf("debug value: %v2f", vec2f(1.0, 2.0));
+}
+"#: Err(naga::valid::ValidationError::EntryPoint {
+            source: naga::valid::EntryPointError::Function(
+                naga::valid::FunctionError::InvalidDebugPrintfSpecifier(_)
+            ),
+            ..
+        }),
+        Capabilities::DEBUG_PRINTF
+    }
+}
+
+#[test]
+fn debug_printf_accepts_width_and_precision() {
+    no_validation_error(
+        r#"enable wgpu_debug_printf;
+
+@compute @workgroup_size(1)
+fn main() {
+    debugPrintf("values: %8d %.2f %1.f %1.2f %%", 1i, 2.0f, 3.0f, 4.0f);
+}
+"#,
+        Capabilities::DEBUG_PRINTF,
+    );
+}
+
+#[test]
+fn debug_printf_rejects_malformed_width_and_precision() {
+    for specifier in ["%", "%2", "%2.", "%2.3", "%#x", "%1..f"] {
+        check_one_validation!(
+            &format!(
+                "enable wgpu_debug_printf;
+@compute @workgroup_size(1)
+fn main() {{
+    debugPrintf(\"{specifier}\");
+}}"
+            ),
+            Err(naga::valid::ValidationError::EntryPoint {
+                source: naga::valid::EntryPointError::Function(
+                    naga::valid::FunctionError::InvalidDebugPrintfSpecifier(_)
+                ),
+                ..
+            }),
+            Capabilities::DEBUG_PRINTF
+        );
+    }
+}
+
+#[test]
+fn debug_printf_rejects_wrong_specifier_type() {
+    for (format, value, expected_actual) in [
+        ("%f", "1u", "u32"),
+        ("%.2g", "1u", "u32"),
+        ("%d", "2.4f", "f32"),
+        ("%lu", "1u", "u32"),
+        ("%x", "vec2u(1)", "vec2<u32>"),
+    ] {
+        check_one_validation!(
+            &format!(
+                "enable wgpu_debug_printf;
+@compute @workgroup_size(1)
+fn main() {{
+    debugPrintf(\"{format}\", {value});
+}}"
+            ),
+            Err(naga::valid::ValidationError::EntryPoint {
+                source: naga::valid::EntryPointError::Function(
+                    naga::valid::FunctionError::InvalidDebugPrintfArgument {
+                        specifier,
+                        actual,
+                        ..
+                    }
+                ),
+                ..
+            }) if specifier == &format[1..] && actual == expected_actual,
+            Capabilities::DEBUG_PRINTF
+        );
+    }
+}
+
 /// Checks that every ray tracing pipeline binding in naga is invalid in other stages.
 #[test]
 fn check_ray_tracing_pipeline_bindings() {
@@ -4975,6 +6223,7 @@ fn check_ray_tracing_pipeline_bindings() {
         ("object_to_world", "mat4x3<f32>"),
         ("world_to_object", "mat4x3<f32>"),
         ("hit_kind", "u32"),
+        ("hit_barycentrics", "vec2<f32>"),
     ] {
         for stage in ["@compute @workgroup_size(1)", " @vertex", "@fragment"] {
             check_one_validation!(
@@ -4992,6 +6241,30 @@ fn check_ray_tracing_pipeline_bindings() {
                 },)
             );
         }
+    }
+}
+
+/// Checks that `hit_barycentrics` is rejected in the ray tracing pipeline stages
+/// that have no hit, since it is backed by a hit attribute.
+#[test]
+fn check_ray_tracing_pipeline_hit_barycentrics_stage() {
+    for stage in ["@ray_generation", "@miss @incoming_payload(incoming)"] {
+        check_one_validation!(
+            &format!(
+                "enable wgpu_ray_tracing_pipeline;
+            var<incoming_ray_payload> incoming: u32;
+
+            {stage} fn main(@builtin(hit_barycentrics) bary: vec2<f32>) {{}}"
+            ),
+            Err(naga::valid::ValidationError::EntryPoint {
+                source: naga::valid::EntryPointError::Argument(
+                    0,
+                    naga::valid::VaryingError::InvalidBuiltInStage(_),
+                ),
+                ..
+            },),
+            Capabilities::RAY_TRACING_PIPELINE
+        );
     }
 }
 
@@ -5202,4 +6475,713 @@ fn bitwise_shift_errors() {
         }),
         naga::valid::Capabilities::SHADER_INT64
     }
+}
+
+#[test]
+fn unterminated_block_comment_errors() {
+    check_success("/* Closed */");
+
+    check_error_matches("/* unterminated", "unterminated block comment");
+    check_error_matches(
+        "/* unterminated /* terimated inner */",
+        "unterminated block comment",
+    );
+    check_error_matches(
+        "const N: u32 = 1u; /* Trailing unterminated",
+        "unterminated block comment",
+    )
+}
+
+#[test]
+fn compute_shaders_dont_accept_result_types() {
+    check_validation! {
+        "
+        @compute @workgroup_size(1)
+        fn main() -> @location(0) u32 { return 0; }
+        ":
+        Err(
+            naga::valid::ValidationError::EntryPoint {
+                stage: naga::ShaderStage::Compute,
+                source: naga::valid::EntryPointError::UnexpectedComputeShaderEntryResult,
+                ..
+            },
+        )
+    }
+
+    check_validation! {
+        "
+        struct ComputeOutput {
+            @location(0) output0: vec4<f32>,
+            @location(1) output1: u32,
+        }
+        @compute @workgroup_size(1)
+        fn main() -> ComputeOutput { return ComputeOutput(vec4(0.0), 1); }
+        ":
+        Err(
+            naga::valid::ValidationError::EntryPoint {
+                stage: naga::ShaderStage::Compute,
+                source: naga::valid::EntryPointError::UnexpectedComputeShaderEntryResult,
+                ..
+            },
+        )
+    }
+}
+
+#[test]
+fn user_locations_not_accepted_in_compute_entry_point_arguments() {
+    check_validation! {
+        "
+        @compute @workgroup_size(1)
+        fn main(@location(0) _input: u32) { return; }
+        ":
+        Err(
+            naga::valid::ValidationError::EntryPoint {
+                stage: naga::ShaderStage::Compute,
+                source: naga::valid::EntryPointError::Argument(
+                    0,
+                    naga::valid::VaryingError::InvalidAttributeInStage(
+                        "location",
+                        naga::ShaderStage::Compute,
+                    ),
+                ),
+                ..
+            },
+        )
+    }
+
+    check_validation! {
+        "
+        struct ComputeInput {
+            @location(0) input0: vec4<f32>,
+            @location(1) input1: u32,
+        }
+        @compute @workgroup_size(1)
+        fn main(_input: ComputeInput) { return; }
+        ":
+        Err(
+            naga::valid::ValidationError::EntryPoint {
+                stage: naga::ShaderStage::Compute,
+                source: naga::valid::EntryPointError::Argument(
+                    0,
+                    naga::valid::VaryingError::InvalidAttributeInStage(
+                        "location",
+                        naga::ShaderStage::Compute
+                    ),
+                ),
+                ..
+            },
+        )
+    }
+}
+
+#[test]
+fn ray_query_store() {
+    // ray queries cannot be stored to despite them being a `var`
+    check_validation! {
+        r#"
+            enable wgpu_ray_query;
+
+            @compute @workgroup_size(1)
+            fn main() {
+                var rq: ray_query;
+                var rq_2: ray_query;
+                rq = rq_2;
+            }
+        "#:
+        Err(naga::valid::ValidationError::EntryPoint {
+            stage: naga::ShaderStage::Compute,
+            source: naga::valid::EntryPointError::Function(
+                naga::valid::FunctionError::RayQueryStore(_)
+            ),
+            ..
+        }),
+        Capabilities::RAY_QUERY
+    }
+}
+
+#[test]
+fn ray_query_initializer() {
+    // ray queries cannot have initializers
+    check_validation! {
+        r#"
+            enable wgpu_ray_query;
+
+            @compute @workgroup_size(1)
+            fn main() {
+                var rq: ray_query = ray_query();
+            }
+        "#:
+        Err(naga::valid::ValidationError::EntryPoint {
+            stage: naga::ShaderStage::Compute,
+            source: naga::valid::EntryPointError::Function(
+                naga::valid::FunctionError::LocalVariable {
+                    source: naga::valid::LocalVariableError::RayQueryWithInitializeExpression,
+                    ..
+                },
+            ),
+            ..
+        }),
+        Capabilities::RAY_QUERY
+    }
+}
+
+#[test]
+fn ray_query_let() {
+    check_error_matches(
+        "
+            enable wgpu_ray_query;
+
+            @compute @workgroup_size(1)
+            fn main() {
+                var rq: ray_query;
+                let _rq_1 = rq;
+            }
+        ",
+        "Ray query with initialize",
+    );
+}
+
+#[test]
+fn ray_query_as_binding() {
+    // ray queries cannot be in bindings
+    check_validation! {
+        r#"
+            enable wgpu_ray_query;
+
+            @group(0) @binding(0)
+            var rq: ray_query;
+
+            @compute @workgroup_size(1)
+            fn main() {
+                _=rq;
+            }
+        "#:
+        Err(naga::valid::ValidationError::GlobalVariable {  source: naga::valid::GlobalVariableError::InvalidBinding, ..}),
+        Capabilities::RAY_QUERY
+    }
+}
+
+/// The `hit_object` type requires the `wgpu_ray_tracing_invocation_reorder`
+/// enable extension and the matching capability.
+#[test]
+fn check_ray_tracing_invocation_reorder_hit_object_type() {
+    check_extension_validation!(
+        Capabilities::RAY_TRACING_INVOCATION_REORDER,
+        r#"fn f() {
+    var ho: hit_object;
+}
+"#,
+        r#"error: the `wgpu_ray_tracing_invocation_reorder` enable extension is not enabled
+  ┌─ wgsl:2:13
+  │
+2 │     var ho: hit_object;
+  │             ^^^^^^^^^^ the `wgpu_ray_tracing_invocation_reorder` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_ray_tracing_invocation_reorder;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::Type {
+            source: naga::valid::TypeError::MissingCapability(
+                Capabilities::RAY_TRACING_INVOCATION_REORDER
+            ),
+            ..
+        })
+    );
+}
+
+/// `reorderThread` requires the `wgpu_ray_tracing_invocation_reorder` enable
+/// extension, even in the form that takes no hit object.
+#[test]
+fn check_ray_tracing_invocation_reorder_reorder_thread() {
+    check_extension_validation!(
+        Capabilities::RAY_TRACING_INVOCATION_REORDER,
+        r#"enable wgpu_ray_tracing_pipeline;
+
+@ray_generation
+fn main() {
+    reorderThread(1u, 2u);
+}
+"#,
+        r#"error: the `wgpu_ray_tracing_invocation_reorder` enable extension is not enabled
+  ┌─ wgsl:5:5
+  │
+5 │     reorderThread(1u, 2u);
+  │     ^^^^^^^^^^^^^ the `wgpu_ray_tracing_invocation_reorder` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_ray_tracing_invocation_reorder;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::EntryPoint {
+            source: naga::valid::EntryPointError::Function(
+                naga::valid::FunctionError::MissingCapability(
+                    Capabilities::RAY_TRACING_INVOCATION_REORDER
+                ),
+            ),
+            ..
+        })
+    );
+}
+
+/// Every hit object built-in is rejected without the enable extension, because
+/// the `hit_object` type it operates on is itself gated by that extension.
+#[test]
+fn check_ray_tracing_invocation_reorder_builtins_need_extension() {
+    for call in [
+        "hitObjectTraceRay(&ho, acc_struct, desc, &payload)",
+        "hitObjectRecordMiss(&ho, desc)",
+        "hitObjectRecordEmpty(&ho)",
+        "hitObjectExecuteShader(&ho, &payload)",
+        "_ = hitObjectIsEmpty(&ho)",
+        "_ = hitObjectIsHit(&ho)",
+        "_ = hitObjectIsMiss(&ho)",
+        "_ = hitObjectGetIntersection(&ho)",
+        "hitObjectRecordFromQuery(&ho, &rq)",
+        "reorderThread(&ho)",
+        "reorderThread(&ho, 1u, 2u)",
+    ] {
+        check(
+            &format!(
+                r#"enable wgpu_ray_tracing_pipeline;
+enable wgpu_ray_query;
+@group(0) @binding(0) var acc_struct: acceleration_structure;
+var<ray_payload> payload: u32;
+
+@ray_generation
+fn main() {{
+    var ho: hit_object;
+    var rq: ray_query;
+    let desc = RayDesc(0u, 0xffu, 0.1, 100.0, vec3(0.0), vec3(0.0, 1.0, 0.0));
+    {call};
+}}
+"#
+            ),
+            r#"error: the `wgpu_ray_tracing_invocation_reorder` enable extension is not enabled
+  ┌─ wgsl:8:13
+  │
+8 │     var ho: hit_object;
+  │             ^^^^^^^^^^ the `wgpu_ray_tracing_invocation_reorder` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_ray_tracing_invocation_reorder;` at the top of the shader, before any other items.
+
+"#,
+        );
+    }
+}
+
+/// `hitObjectRecordFromQuery` requires a pointer to a ray query, not to
+/// anything else.
+#[test]
+fn check_ray_tracing_invocation_reorder_record_from_query_wrong_pointer() {
+    check(
+        "enable wgpu_ray_tracing_pipeline;
+enable wgpu_ray_tracing_invocation_reorder;
+
+@ray_generation
+fn main() {
+    var ho: hit_object;
+    hitObjectRecordFromQuery(&ho, &ho);
+}
+",
+        "error: ray query operation is done on a pointer to a non-ray-query
+  ┌─ wgsl:7:35
+  │
+7 │     hitObjectRecordFromQuery(&ho, &ho);
+  │                                   ^^^ ray query pointer is invalid
+
+",
+    );
+}
+
+/// Reordering by a hit object is only allowed in the ray generation stage.
+#[test]
+fn check_ray_tracing_invocation_reorder_hit_object_reorder_stage() {
+    for call in ["reorderThread(&ho)", "reorderThread(&ho, 1u, 2u)"] {
+        check_one_validation!(
+            &format!(
+                r#"
+                    enable wgpu_ray_tracing_pipeline;
+                    enable wgpu_ray_tracing_invocation_reorder;
+
+                    var<incoming_ray_payload> incoming: u32;
+
+                    @closest_hit @incoming_payload(incoming)
+                    fn main() {{
+                        var ho: hit_object;
+                        {call};
+                    }}
+                "#
+            ),
+            Err(naga::valid::ValidationError::EntryPoint {
+                source: naga::valid::EntryPointError::ForbiddenStageOperations,
+                ..
+            }),
+            Capabilities::RAY_TRACING_PIPELINE | Capabilities::RAY_TRACING_INVOCATION_REORDER
+        );
+    }
+}
+
+/// Hit object variables cannot have initializers.
+#[test]
+fn check_ray_tracing_invocation_reorder_initializer() {
+    check_validation! {
+        r#"
+            enable wgpu_ray_tracing_pipeline;
+            enable wgpu_ray_tracing_invocation_reorder;
+
+            @ray_generation
+            fn main() {
+                var ho: hit_object = hit_object();
+            }
+        "#:
+        Err(naga::valid::ValidationError::EntryPoint {
+            stage: naga::ShaderStage::RayGeneration,
+            source: naga::valid::EntryPointError::Function(
+                naga::valid::FunctionError::LocalVariable {
+                    source: naga::valid::LocalVariableError::HitObjectWithInitializeExpression,
+                    ..
+                },
+            ),
+            ..
+        }),
+        Capabilities::RAY_TRACING_PIPELINE | Capabilities::RAY_TRACING_INVOCATION_REORDER
+    }
+}
+
+/// `hit_object()` is not a value that can be constructed, even where the
+/// result is discarded: the SPIR-V type has no null constant.
+#[test]
+fn check_ray_tracing_invocation_reorder_zero_value() {
+    check_validation! {
+        r#"
+            enable wgpu_ray_tracing_pipeline;
+            enable wgpu_ray_tracing_invocation_reorder;
+
+            @ray_generation
+            fn main() {
+                _ = hit_object();
+            }
+        "#:
+        Err(naga::valid::ValidationError::EntryPoint {
+            stage: naga::ShaderStage::RayGeneration,
+            source: naga::valid::EntryPointError::Function(
+                naga::valid::FunctionError::Expression {
+                    source: naga::valid::ExpressionError::InvalidZeroValue(_),
+                    ..
+                },
+            ),
+            ..
+        }),
+        Capabilities::RAY_TRACING_PIPELINE | Capabilities::RAY_TRACING_INVOCATION_REORDER
+    }
+}
+
+/// Hit objects cannot be loaded, even though they are declared with `var`. This
+/// also prevents copying one hit object to another.
+#[test]
+fn check_ray_tracing_invocation_reorder_load() {
+    check_validation! {
+        r#"
+            enable wgpu_ray_tracing_pipeline;
+            enable wgpu_ray_tracing_invocation_reorder;
+
+            @ray_generation
+            fn main() {
+                var ho: hit_object;
+                var ho_2: hit_object;
+                ho = ho_2;
+            }
+        "#,
+        r#"
+            enable wgpu_ray_tracing_pipeline;
+            enable wgpu_ray_tracing_invocation_reorder;
+
+            @ray_generation
+            fn main() {
+                var ho: hit_object;
+                _ = ho;
+            }
+        "#:
+        Err(naga::valid::ValidationError::EntryPoint {
+            stage: naga::ShaderStage::RayGeneration,
+            source: naga::valid::EntryPointError::Function(
+                naga::valid::FunctionError::Expression {
+                    source: naga::valid::ExpressionError::InvalidPointerType(_),
+                    ..
+                },
+            ),
+            ..
+        }),
+        Capabilities::RAY_TRACING_PIPELINE | Capabilities::RAY_TRACING_INVOCATION_REORDER
+    }
+}
+
+/// Functions cannot return hit objects.
+#[test]
+fn check_ray_tracing_invocation_reorder_return() {
+    check_validation! {
+        r#"
+            enable wgpu_ray_tracing_pipeline;
+            enable wgpu_ray_tracing_invocation_reorder;
+
+            fn make() -> hit_object {
+                var ho: hit_object;
+                return ho;
+            }
+
+            @ray_generation
+            fn main() {
+                _ = make();
+            }
+        "#:
+        Err(naga::valid::ValidationError::Function {
+            source: naga::valid::FunctionError::NonConstructibleReturnType,
+            ..
+        }),
+        Capabilities::RAY_TRACING_PIPELINE | Capabilities::RAY_TRACING_INVOCATION_REORDER
+    }
+}
+
+/// Hit objects cannot be array elements or struct members, in any address
+/// space or stage.
+#[test]
+fn check_ray_tracing_invocation_reorder_composite() {
+    check_validation! {
+        r#"
+            enable wgpu_ray_tracing_pipeline;
+            enable wgpu_ray_tracing_invocation_reorder;
+
+            @ray_generation
+            fn main() {
+                var a: array<hit_object, 2>;
+                _ = hitObjectIsHit(&a[0]);
+            }
+        "#,
+        r#"
+            enable wgpu_ray_tracing_pipeline;
+            enable wgpu_ray_tracing_invocation_reorder;
+
+            struct S {
+                ho: hit_object,
+            }
+
+            @ray_generation
+            fn main() {
+                var s: S;
+            }
+        "#,
+        r#"
+            enable wgpu_ray_tracing_pipeline;
+            enable wgpu_ray_tracing_invocation_reorder;
+
+            var<private> a: array<hit_object, 2>;
+
+            @ray_generation
+            fn main() {}
+        "#,
+        r#"
+            enable wgpu_ray_tracing_pipeline;
+            enable wgpu_ray_tracing_invocation_reorder;
+
+            struct S {
+                ho: hit_object,
+            }
+
+            var<workgroup> s: S;
+
+            @ray_generation
+            fn main() {}
+        "#,
+        r#"
+            enable wgpu_ray_tracing_invocation_reorder;
+
+            @compute @workgroup_size(1)
+            fn main() {
+                let a = array<hit_object, 1>();
+            }
+        "#:
+        Err(naga::valid::ValidationError::Type {
+            source: naga::valid::TypeError::InvalidArrayBaseType(_)
+                | naga::valid::TypeError::InvalidData(_),
+            ..
+        }),
+        Capabilities::RAY_TRACING_PIPELINE | Capabilities::RAY_TRACING_INVOCATION_REORDER
+    }
+}
+
+/// A `let` binding of a hit object is rejected, since a `let` requires an
+/// initializer.
+#[test]
+fn check_ray_tracing_invocation_reorder_let() {
+    check_error_matches(
+        "
+            enable wgpu_ray_tracing_pipeline;
+            enable wgpu_ray_tracing_invocation_reorder;
+
+            @ray_generation
+            fn main() {
+                var ho: hit_object;
+                let _ho_1 = ho;
+            }
+        ",
+        "Hit object with initialize",
+    );
+}
+
+/// Merely declaring a hit object variable is only allowed in the ray tracing
+/// pipeline stages that can hold a hit, whether the declaration is in the
+/// entry point itself or in a function it calls. Otherwise a SPIR-V module for
+/// an unrelated stage would demand the invocation reorder capability.
+#[test]
+fn check_ray_tracing_invocation_reorder_local_variable_stage() {
+    for body in ["var ho: hit_object;", "declare();"] {
+        check_one_validation!(
+            &format!(
+                r#"
+                    enable wgpu_ray_tracing_invocation_reorder;
+
+                    fn declare() {{
+                        var ho: hit_object;
+                    }}
+
+                    @compute @workgroup_size(1)
+                    fn main() {{
+                        {body}
+                    }}
+                "#
+            ),
+            Err(naga::valid::ValidationError::EntryPoint {
+                stage: naga::ShaderStage::Compute,
+                source: naga::valid::EntryPointError::ForbiddenStageOperations,
+                ..
+            }),
+            Capabilities::RAY_TRACING_INVOCATION_REORDER
+        );
+    }
+}
+
+/// `reorderThread` is only allowed in the ray generation stage.
+#[test]
+fn check_ray_tracing_invocation_reorder_reorder_thread_stage() {
+    check_one_validation!(
+        r#"
+            enable wgpu_ray_tracing_pipeline;
+            enable wgpu_ray_tracing_invocation_reorder;
+
+            var<incoming_ray_payload> incoming: u32;
+
+            @closest_hit @incoming_payload(incoming)
+            fn main() {
+                reorderThread(1u, 2u);
+            }
+        "#,
+        Err(naga::valid::ValidationError::EntryPoint {
+            source: naga::valid::EntryPointError::ForbiddenStageOperations,
+            ..
+        }),
+        Capabilities::RAY_TRACING_PIPELINE | Capabilities::RAY_TRACING_INVOCATION_REORDER
+    );
+}
+
+/// Hit object operations are only allowed in the ray tracing pipeline stages
+/// that can have a hit.
+#[test]
+fn check_ray_tracing_invocation_reorder_hit_object_stage() {
+    check_one_validation!(
+        r#"
+            enable wgpu_ray_tracing_pipeline;
+            enable wgpu_ray_tracing_invocation_reorder;
+
+            @group(0) @binding(0) var acc_struct: acceleration_structure;
+            var<ray_payload> payload: u32;
+
+            @compute @workgroup_size(1)
+            fn main() {
+                var ho: hit_object;
+                let desc = RayDesc(0u, 0xffu, 0.1, 100.0, vec3(0.0), vec3(0.0, 1.0, 0.0));
+                hitObjectTraceRay(&ho, acc_struct, desc, &payload);
+            }
+        "#,
+        Err(naga::valid::ValidationError::EntryPoint {
+            source: naga::valid::EntryPointError::ForbiddenStageOperations,
+            ..
+        }),
+        Capabilities::RAY_TRACING_PIPELINE | Capabilities::RAY_TRACING_INVOCATION_REORDER
+    );
+}
+
+/// All ray tracing pipeline payloads in a module must have the same type,
+/// including the ones passed to hit object operations.
+#[test]
+fn check_ray_tracing_invocation_reorder_mismatched_payload() {
+    check_one_validation!(
+        r#"
+            enable wgpu_ray_tracing_pipeline;
+            enable wgpu_ray_tracing_invocation_reorder;
+
+            @group(0) @binding(0) var acc_struct: acceleration_structure;
+            var<ray_payload> payload: u32;
+            var<ray_payload> other_payload: f32;
+
+            @ray_generation
+            fn main() {
+                var ho: hit_object;
+                let desc = RayDesc(0u, 0xffu, 0.1, 100.0, vec3(0.0), vec3(0.0, 1.0, 0.0));
+                traceRay(acc_struct, desc, &payload);
+                hitObjectExecuteShader(&ho, &other_payload);
+            }
+        "#,
+        Err(naga::valid::ValidationError::EntryPoint {
+            source: naga::valid::EntryPointError::Function(
+                naga::valid::FunctionError::MismatchedPayloadType(_, _),
+            ),
+            ..
+        }),
+        Capabilities::RAY_TRACING_PIPELINE | Capabilities::RAY_TRACING_INVOCATION_REORDER
+    );
+}
+
+/// The operands of `reorderThread` are `u32`, so anything that does not
+/// automatically convert to `u32` is rejected.
+#[test]
+fn check_ray_tracing_invocation_reorder_non_u32_hint() {
+    check(
+        "enable wgpu_ray_tracing_pipeline;
+enable wgpu_ray_tracing_invocation_reorder;
+
+@ray_generation
+fn main() {
+    reorderThread(1.0, 2u);
+}
+",
+        "error: automatic conversions cannot convert elements of `{AbstractFloat}` to `u32`
+  ┌─ wgsl:6:19
+  │
+6 │     reorderThread(1.0, 2u);
+  │                   ^^^ this expression has type {AbstractFloat}
+
+",
+    );
+}
+
+/// Hit object built-ins reject pointers to anything but a hit object.
+#[test]
+fn check_ray_tracing_invocation_reorder_wrong_pointer() {
+    check(
+        "enable wgpu_ray_query;
+enable wgpu_ray_tracing_invocation_reorder;
+
+@compute @workgroup_size(1)
+fn main() {
+    var rq: ray_query;
+    _ = hitObjectIsHit(&rq);
+}
+",
+        "error: hit object operation is done on a pointer to a non-hit-object
+  ┌─ wgsl:7:24
+  │
+7 │     _ = hitObjectIsHit(&rq);
+  │                        ^^^ hit object pointer is invalid
+
+",
+    );
 }

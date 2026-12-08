@@ -244,7 +244,7 @@ pub fn apply_limit_buckets(mut raw: hal::DynExposedAdapter) -> Option<hal::DynEx
 /// at that point neither excluding the tier1 formats from WebIDL entirely nor allowing
 /// content to use them on a device that doesn't have the feature enabled will be
 /// acceptable. See <https://github.com/gfx-rs/wgpu/issues/8122>.
-const EXEMPT_FEATURES: Features = Features::EXTERNAL_TEXTURE
+pub(crate) const EXEMPT_FEATURES: Features = Features::EXTERNAL_TEXTURE
     .union(Features::TEXTURE_FORMAT_NV12)
     .union(Features::TEXTURE_FORMAT_P010)
     .union(Features::TEXTURE_FORMAT_16BIT_NORM);
@@ -277,7 +277,7 @@ pub(crate) fn buckets() -> impl Iterator<Item = &'static Bucket> {
 // are to avoid introducing platform or backend dependencies.
 //
 // **`max_vertex_attributes`:** While there is broad support for 32, Intel hardware with
-// Vulkan only supports 29.
+// Vulkan only supports 29; the D3D12 backend is also limited to 30.
 // See <https://gitlab.freedesktop.org/mesa/mesa/-/blob/465c186fc5f72c51bda943ac0e19f6512f8e6262/src/intel/vulkan/anv_private.h#L188>.
 //
 // **`max_dynamic_{storage,uniform}_buffers_per_pipeline_layout`:** These are limited to
@@ -291,7 +291,7 @@ const UPLEVEL: Bucket = Bucket {
     name: "uplevel-defaults",
     limits: Limits {
         max_bind_groups: 8,
-        // wgpu does not implement max_bind_groups_plus_vertex_buffers
+        // use default max_bind_groups_plus_vertex_buffers
         // use default max_bindings_per_bind_group
         max_buffer_size: 1 << 30, // 1 GB
         max_color_attachment_bytes_per_sample: 64,
@@ -308,12 +308,12 @@ const UPLEVEL: Bucket = Bucket {
         // use default max_sampled_textures_per_shader_stage
         // use default max_samplers_per_shader_stage
         // use default max_storage_buffer_binding_size
-        // wgpu does not implement max_storage_buffers_in_fragment_stage: 8,
-        // wgpu does not implement max_storage_buffers_in_vertex_stage: 8,
         // use default max_storage_buffers_per_shader_stage
-        // wgpu does not implement max_storage_textures_in_fragment_stage: 8,
-        // wgpu does not implement max_storage_textures_in_vertex_stage: 8,
+        // use default max_storage_buffers_in_vertex_stage
+        // use default max_storage_buffers_in_fragment_stage
         max_storage_textures_per_shader_stage: 8,
+        max_storage_textures_in_vertex_stage: 8,
+        max_storage_textures_in_fragment_stage: 8,
         max_texture_array_layers: 2048,
         max_texture_dimension_1d: 16384,
         max_texture_dimension_2d: 16384,
@@ -332,7 +332,8 @@ const UPLEVEL: Bucket = Bucket {
         subgroup_min_size: 4,
         subgroup_max_size: 128,
     },
-    features: Features::DEPTH_CLIP_CONTROL
+    features: Features::CORE_FEATURES_AND_LIMITS
+        .union(Features::DEPTH_CLIP_CONTROL)
         .union(Features::DEPTH32FLOAT_STENCIL8)
         // omit TEXTURE_COMPRESSION_ASTC
         // omit TEXTURE_COMPRESSION_ASTC_SLICED_3D
@@ -345,7 +346,7 @@ const UPLEVEL: Bucket = Bucket {
         .union(Features::RG11B10UFLOAT_RENDERABLE)
         .union(Features::BGRA8UNORM_STORAGE)
         .union(Features::FLOAT32_FILTERABLE)
-        // FLOAT32_BLENDABLE not implemented in wgpu dx12 backend; https://github.com/gfx-rs/wgpu/issues/6555
+        .union(Features::FLOAT32_BLENDABLE)
         // CLIP_DISTANCES not implemented in wgpu dx12 backend; https://github.com/gfx-rs/wgpu/issues/6236
         .union(Features::DUAL_SOURCE_BLENDING)
         // TIER1/TIER2 not implemented in wgpu; https://github.com/gfx-rs/wgpu/issues/8122
@@ -362,6 +363,9 @@ const BUCKET_M1: Bucket = Bucket {
         max_dynamic_uniform_buffers_per_pipeline_layout: 12,
         max_sampled_textures_per_shader_stage: 48,
         max_storage_buffer_binding_size: 1 << 30, // 1 GB,
+        max_storage_buffers_per_shader_stage: 9,
+        max_storage_buffers_in_vertex_stage: 9,
+        max_storage_buffers_in_fragment_stage: 9,
         max_vertex_attributes: 31,
         ..UPLEVEL.limits
     },
@@ -376,7 +380,6 @@ const BUCKET_M1: Bucket = Bucket {
         .union(Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D)
         .union(Features::TEXTURE_COMPRESSION_ETC2)
         .union(Features::SHADER_F16)
-        .union(Features::FLOAT32_BLENDABLE)
         .union(Features::CLIP_DISTANCES),
 };
 
@@ -389,7 +392,9 @@ const BUCKET_A2: Bucket = Bucket {
         max_sampled_textures_per_shader_stage: 48,
         max_storage_buffer_binding_size: 1 << 30, // 1 GB,
         max_storage_buffers_per_shader_stage: 16,
-        max_vertex_attributes: 32,
+        max_storage_buffers_in_vertex_stage: 16,
+        max_storage_buffers_in_fragment_stage: 16,
+        max_vertex_attributes: 30,
         ..UPLEVEL.limits
     },
     info: BucketedAdapterInfo {
@@ -408,6 +413,8 @@ const BUCKET_I1: Bucket = Bucket {
         max_sampled_textures_per_shader_stage: 48,
         max_storage_buffer_binding_size: 1 << 29, // 512 MB,
         max_storage_buffers_per_shader_stage: 16,
+        max_storage_buffers_in_vertex_stage: 16,
+        max_storage_buffers_in_fragment_stage: 16,
         ..UPLEVEL.limits
     },
     info: BucketedAdapterInfo {
@@ -427,7 +434,9 @@ const BUCKET_N1: Bucket = Bucket {
         max_sampled_textures_per_shader_stage: 48,
         max_storage_buffer_binding_size: 1 << 30, // 1 GB,
         max_storage_buffers_per_shader_stage: 16,
-        max_vertex_attributes: 32,
+        max_storage_buffers_in_vertex_stage: 16,
+        max_storage_buffers_in_fragment_stage: 16,
+        max_vertex_attributes: 30,
         ..UPLEVEL.limits
     },
     info: BucketedAdapterInfo {
@@ -446,7 +455,9 @@ const BUCKET_A1: Bucket = Bucket {
         max_sampled_textures_per_shader_stage: 48,
         max_storage_buffer_binding_size: 1 << 30, // 1 GB,
         max_storage_buffers_per_shader_stage: 16,
-        max_vertex_attributes: 32,
+        max_storage_buffers_in_vertex_stage: 16,
+        max_storage_buffers_in_fragment_stage: 16,
+        max_vertex_attributes: 30,
         ..UPLEVEL.limits
     },
     info: BucketedAdapterInfo {
@@ -466,7 +477,9 @@ const BUCKET_NO_F16: Bucket = Bucket {
         max_sampled_textures_per_shader_stage: 48,
         max_storage_buffer_binding_size: 1 << 30, // 1 GB
         max_storage_buffers_per_shader_stage: 16,
-        max_vertex_attributes: 32,
+        max_storage_buffers_in_vertex_stage: 16,
+        max_storage_buffers_in_fragment_stage: 16,
+        max_vertex_attributes: 30,
         ..UPLEVEL.limits
     },
     info: BucketedAdapterInfo {
@@ -483,6 +496,8 @@ const BUCKET_LLVMPIPE: Bucket = Bucket {
         max_color_attachment_bytes_per_sample: 128,
         max_sampled_textures_per_shader_stage: 48,
         max_storage_buffers_per_shader_stage: 16,
+        max_storage_buffers_in_vertex_stage: 16,
+        max_storage_buffers_in_fragment_stage: 16,
         max_vertex_attributes: 32,
         ..UPLEVEL.limits
     },
@@ -504,7 +519,9 @@ const BUCKET_WARP: Bucket = Bucket {
         max_color_attachment_bytes_per_sample: 128,
         max_sampled_textures_per_shader_stage: 48,
         max_storage_buffers_per_shader_stage: 16,
-        max_vertex_attributes: 32,
+        max_storage_buffers_in_vertex_stage: 16,
+        max_storage_buffers_in_fragment_stage: 16,
+        max_vertex_attributes: 30,
         ..UPLEVEL.limits
     },
     info: BucketedAdapterInfo {
@@ -520,7 +537,7 @@ const BUCKET_DEFAULT: Bucket = Bucket {
     name: "default",
     limits: Limits::defaults(),
     info: BucketedAdapterInfo::defaults(),
-    features: Features::empty(),
+    features: Features::CORE_FEATURES_AND_LIMITS,
 };
 
 // WebGPU default limits, is a fallback adapter
@@ -531,7 +548,7 @@ const BUCKET_FALLBACK: Bucket = Bucket {
         is_fallback_adapter: true,
         ..BucketedAdapterInfo::defaults()
     },
-    features: Features::empty(),
+    features: Features::CORE_FEATURES_AND_LIMITS,
 };
 
 #[cfg(test)]
@@ -542,7 +559,8 @@ mod tests {
     #[test]
     fn enumerate_webgpu_features() {
         let difference = Features::all_webgpu_mask().difference(
-            Features::DEPTH_CLIP_CONTROL
+            Features::CORE_FEATURES_AND_LIMITS
+                .union(Features::DEPTH_CLIP_CONTROL)
                 .union(Features::DEPTH32FLOAT_STENCIL8)
                 .union(Features::TEXTURE_COMPRESSION_ASTC)
                 .union(Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D)
@@ -562,9 +580,9 @@ mod tests {
                 //.union(Features::TEXTURE_FORMATS_TIER1) not implemented
                 //.union(Features::TEXTURE_FORMATS_TIER2) not implemented
                 .union(Features::PRIMITIVE_INDEX)
-                //.union(Features::TEXTURE_COMPONENT_SWIZZLE) not implemented
-                // Standard-track features not in official spec
-                .union(Features::IMMEDIATES),
+                .union(Features::TEXTURE_COMPONENT_SWIZZLE)
+                .union(Features::IMMEDIATES)
+                .union(Features::DEBUG_PRINTF),
         );
         assert!(
             difference.is_empty(),

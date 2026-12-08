@@ -58,8 +58,9 @@ impl TextureView {
     ///
     /// This method will return None if:
     /// - The texture view is not from the backend specified by `A`.
-    /// - The texture view is from the `webgpu` or `custom` backend.
-    /// - The texture this view points to has had [`Texture::destroy()`] called on it.
+    /// - The texture view is from [`Backend::BrowserWebGpu`].
+    ///   (Use `TextureView::as_webgpu()` instead.)
+    /// - The texture view is from a custom backend.
     ///
     /// # Safety
     ///
@@ -72,13 +73,43 @@ impl TextureView {
     #[cfg(wgpu_core)]
     pub unsafe fn as_hal<A: hal::Api>(&self) -> Option<impl Deref<Target = A::TextureView>> {
         let view = self.inner.as_core_opt()?;
-        unsafe { view.context.texture_view_as_hal::<A>(view) }
+        unsafe { view.as_hal::<A>() }
+    }
+
+    /// Returns the underlying [`webgpu::GpuTextureView`] handle if this view
+    /// is on the WebGPU backend, otherwise `None`.
+    ///
+    /// [`webgpu::GpuTextureView`]: crate::webgpu::GpuTextureView
+    #[cfg(webgpu)]
+    pub fn as_webgpu(&self) -> Option<&webgpu::GpuTextureView> {
+        self.inner.as_webgpu_opt().map(|wv| &wv.inner)
     }
 
     #[cfg(custom)]
     /// Returns custom implementation of TextureView (if custom backend and is internally T)
     pub fn as_custom<T: custom::TextureViewInterface>(&self) -> Option<&T> {
         self.inner.as_custom()
+    }
+}
+
+#[cfg(wgpu_core)]
+impl TextureView {
+    /// Create a new texture view of wgpu from a wgpu-core texture view.
+    ///
+    /// # Arguments
+    ///
+    /// - `core_texture_view` - wgpu-core texture view.
+    pub fn from_core(core_texture_view: alloc::sync::Arc<wgc::resource::TextureView>) -> Self {
+        let texture = Texture::from_core(core_texture_view.texture().clone());
+        Self {
+            inner: crate::backend::wgpu_core::CoreTextureView::from_core(core_texture_view).into(),
+            texture,
+        }
+    }
+
+    /// Returns the underlying wgpu-core device if this `Device` is on the wgpu-core backend, otherwise `None`.
+    pub fn as_core(&self) -> Option<alloc::sync::Arc<wgc::resource::TextureView>> {
+        self.inner.as_core_opt().map(|cd| cd.as_core())
     }
 }
 

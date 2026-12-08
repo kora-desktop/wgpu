@@ -2,9 +2,9 @@
 
 use wasm_bindgen::JsCast;
 use wgpu::ExternalImageSource;
-use wgpu_test::{fail_if, gpu_test, GpuTestConfiguration};
+use wgpu_test::{apply, fail_if, gpu_test, GpuTestConfiguration};
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static IMAGE_BITMAP_IMPORT: GpuTestConfiguration =
     GpuTestConfiguration::new().run_async(|ctx| async move {
         let image_encoded = include_bytes!("3x3_colors.png");
@@ -76,6 +76,20 @@ static IMAGE_BITMAP_IMPORT: GpuTestConfiguration =
             .draw_image_with_image_bitmap(&image_bitmap, 0.0, 0.0)
             .unwrap();
 
+        // Also draw the image onto an OffscreenCanvas to cover the
+        // OffscreenCanvas source path (on GLES it rides the same upload code
+        // as HtmlCanvasElement via a type-erased `TexImageSource`).
+        let offscreen_canvas = web_sys::OffscreenCanvas::new(3, 3).unwrap();
+        let offscreen_context: web_sys::OffscreenCanvasRenderingContext2d = offscreen_canvas
+            .get_context("2d")
+            .unwrap()
+            .unwrap()
+            .dyn_into()
+            .unwrap();
+        offscreen_context
+            .draw_image_with_image_bitmap(&image_bitmap, 0.0, 0.0)
+            .unwrap();
+
         // Decode it cpu side
         let raw_image = image::load_from_memory_with_format(image_encoded, image::ImageFormat::Png)
             .unwrap()
@@ -117,6 +131,7 @@ static IMAGE_BITMAP_IMPORT: GpuTestConfiguration =
         let sources = [
             ExternalImageSource::ImageBitmap(image_bitmap),
             ExternalImageSource::HTMLCanvasElement(canvas),
+            ExternalImageSource::OffscreenCanvas(offscreen_canvas),
         ];
         let cases = [
             TestCase::Normal,
@@ -262,6 +277,7 @@ static IMAGE_BITMAP_IMPORT: GpuTestConfiguration =
                         | wgpu::TextureUsages::COPY_DST
                         | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
 
                 fail_if(
@@ -332,7 +348,7 @@ static IMAGE_BITMAP_IMPORT: GpuTestConfiguration =
                     .await
                     .unwrap();
 
-                let buffer = readback_buffer.slice(..).get_mapped_range();
+                let buffer = readback_buffer.slice(..).get_mapped_range().unwrap();
 
                 // 64 because of 256 byte alignment / 4.
                 let gpu_image = image::RgbaImage::from_vec(64, 3, buffer.to_vec()).unwrap();

@@ -6,7 +6,14 @@
 extern crate wgpu_core as wgc;
 extern crate wgpu_types as wgt;
 
-use std::{borrow::Cow, convert::Infallible, sync::Arc};
+use std::{
+    borrow::Cow,
+    convert::Infallible,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
 use hashbrown::HashMap;
 
@@ -14,9 +21,10 @@ use wgc::{
     binding_model::BindingResource,
     command::{ArcCommand, ArcReferences, BasePass, Command, PointerReferences},
     device::trace::{self, DataKind, DataLoader},
-    id::{Marker, PointerId},
+    id::PointerId,
 };
 
+#[derive(Debug)]
 pub struct Player {
     pipeline_layouts: HashMap<
         wgc::id::PointerId<wgc::id::markers::PipelineLayout>,
@@ -45,6 +53,10 @@ pub struct Player {
     compute_pipelines: HashMap<
         wgc::id::PointerId<wgc::id::markers::ComputePipeline>,
         Arc<wgc::pipeline::ComputePipeline>,
+    >,
+    ray_tracing_pipelines: HashMap<
+        wgc::id::PointerId<wgc::id::markers::RayTracingPipeline>,
+        Arc<wgc::ray_tracing_pipeline::RayTracingPipeline>,
     >,
     pipeline_caches: HashMap<
         wgc::id::PointerId<wgc::id::markers::PipelineCache>,
@@ -75,6 +87,7 @@ impl Default for Player {
             render_bundles: HashMap::new(),
             render_pipelines: HashMap::new(),
             compute_pipelines: HashMap::new(),
+            ray_tracing_pipelines: HashMap::new(),
             pipeline_caches: HashMap::new(),
             query_sets: HashMap::new(),
             buffers: HashMap::new(),
@@ -84,28 +97,6 @@ impl Default for Player {
             samplers: HashMap::new(),
             blas_s: HashMap::new(),
             tlas_s: HashMap::new(),
-        }
-    }
-}
-
-fn process_result<T: Marker, U>(
-    op: &str,
-    map: &mut HashMap<PointerId<T>, U>,
-    id: Option<PointerId<T>>,
-    value: Result<U, impl std::error::Error>,
-) {
-    match (id, value) {
-        (Some(id), Ok(value)) => {
-            map.insert(id, value);
-        }
-        (Some(_), Err(err)) => {
-            panic!("{op} succeeded when recording, but failed on playback: {err}");
-        }
-        (None, Ok(_)) => {
-            panic!("{op} failed when recording, but succeeded on playback");
-        }
-        (None, Err(err)) => {
-            panic!("{op} failed when recording, and failed on playback: {err}");
         }
     }
 }
@@ -126,44 +117,45 @@ impl Player {
             }
             Action::ConfigureSurface { .. }
             | Action::Present(_)
-            | Action::DiscardSurfaceTexture(_) => {
+            | Action::DiscardSurfaceTexture(_)
+            | Action::ReleaseSurfaceTexture(_) => {
                 panic!("Unexpected Surface action: winit feature is not enabled")
             }
             Action::CreateBuffer(id, desc) => {
-                let buffer = device.create_buffer(&desc).expect("create_buffer error");
+                let buffer = device.create_buffer(&desc);
                 self.buffers.insert(id, buffer);
             }
-            Action::FreeBuffer(id) => {
-                // Note: buffer remains in the HashMap. "Free" and "Destroy"
-                // mean the opposite from WebGPU.
+            Action::DestroyBuffer(id) => {
                 let buffer = self.buffers.get(&id).expect("invalid buffer");
                 buffer.destroy();
             }
-            Action::DestroyBuffer(id) => {
+            Action::DropBuffer(id) => {
                 let buffer = self.buffers.remove(&id).expect("invalid buffer");
-                let _ = buffer.unmap();
+                buffer.unmap();
             }
             Action::CreateTexture(id, desc) => {
-                let texture = device.create_texture(&desc).expect("create_texture error");
+                let texture = device.create_texture(&desc);
+
                 self.textures.insert(id, texture);
             }
-            Action::FreeTexture(id) => {
-                // Note: texture remains in the HashMap. "Free" and "Destroy"
-                // mean the opposite from WebGPU.
+            Action::CreateTextureError(id, desc) => {
+                let texture = device.create_texture_error(&desc);
+
+                self.textures.insert(id, texture);
+            }
+            Action::DestroyTexture(id) => {
                 let texture = self.textures.get(&id).expect("invalid texture");
                 texture.destroy();
             }
-            Action::DestroyTexture(id) => {
+            Action::DropTexture(id) => {
                 self.textures.remove(&id).expect("invalid texture");
             }
             Action::CreateTextureView { id, parent, desc } => {
                 let parent_texture = self.resolve_texture_id(parent);
-                let texture_view = device
-                    .create_texture_view(&parent_texture, &desc)
-                    .expect("create_texture_view error");
+                let texture_view = parent_texture.create_view(&desc);
                 self.texture_views.insert(id, texture_view);
             }
-            Action::DestroyTextureView(id) => {
+            Action::DropTextureView(id) => {
                 self.texture_views
                     .remove(&id)
                     .expect("invalid texture view");
@@ -173,39 +165,33 @@ impl Player {
                     .iter()
                     .map(|&id| self.resolve_texture_view_id(id))
                     .collect::<Vec<_>>();
-                let external_texture = device
-                    .create_external_texture(&desc, &planes)
-                    .expect("create_external_texture error");
+                let external_texture = device.create_external_texture(&desc, &planes);
                 self.external_textures.insert(id, external_texture);
             }
-            Action::FreeExternalTexture(id) => {
-                // Note: external texture remains in the HashMap. "Free" and "Destroy"
-                // mean the opposite from WebGPU.
+            Action::DestroyExternalTexture(id) => {
                 let external_texture = self
                     .external_textures
                     .get(&id)
                     .expect("invalid external texture");
                 external_texture.destroy();
             }
-            Action::DestroyExternalTexture(id) => {
+            Action::DropExternalTexture(id) => {
                 self.external_textures
                     .remove(&id)
                     .expect("invalid external texture");
             }
             Action::CreateSampler(id, desc) => {
-                let sampler = device.create_sampler(&desc).expect("create_sampler error");
+                let sampler = device.create_sampler(&desc);
                 self.samplers.insert(id, sampler);
             }
-            Action::DestroySampler(id) => {
+            Action::DropSampler(id) => {
                 self.samplers.remove(&id).expect("invalid sampler");
             }
             Action::GetSurfaceTexture { .. } => {
                 unimplemented!()
             }
             Action::CreateBindGroupLayout(id, desc) => {
-                let bind_group_layout = device
-                    .create_bind_group_layout(&desc)
-                    .expect("create_bind_group_layout error");
+                let bind_group_layout = device.create_bind_group_layout(&desc);
                 self.bind_group_layouts.insert(id, bind_group_layout);
             }
             Action::GetRenderPipelineBindGroupLayout {
@@ -214,9 +200,7 @@ impl Player {
                 index,
             } => {
                 let pipeline = self.resolve_render_pipeline_id(pipeline);
-                let bgl = pipeline
-                    .get_bind_group_layout(index)
-                    .expect("invalid render pipeline");
+                let bgl = pipeline.get_bind_group_layout(index);
                 self.bind_group_layouts.insert(id, bgl);
             }
             Action::GetComputePipelineBindGroupLayout {
@@ -225,12 +209,19 @@ impl Player {
                 index,
             } => {
                 let pipeline = self.resolve_compute_pipeline_id(pipeline);
-                let bgl = pipeline
-                    .get_bind_group_layout(index)
-                    .expect("invalid compute pipeline");
+                let bgl = pipeline.get_bind_group_layout(index);
                 self.bind_group_layouts.insert(id, bgl);
             }
-            Action::DestroyBindGroupLayout(id) => {
+            Action::GetRayTracingPipelineBindGroupLayout {
+                id,
+                pipeline,
+                index,
+            } => {
+                let pipeline = self.resolve_ray_tracing_pipeline_id(pipeline);
+                let (bgl, _error) = pipeline.get_bind_group_layout(index);
+                self.bind_group_layouts.insert(id, bgl);
+            }
+            Action::DropBindGroupLayout(id) => {
                 self.bind_group_layouts
                     .remove(&id)
                     .expect("invalid bind group layout");
@@ -243,30 +234,26 @@ impl Player {
                     .map(|bgl_id| bgl_id.map(|bgl_id| self.resolve_bind_group_layout_id(bgl_id)))
                     .collect();
 
-                let resolved_desc = wgc::binding_model::ResolvedPipelineLayoutDescriptor {
+                let resolved_desc = wgc::binding_model::PipelineLayoutDescriptor {
                     label: desc.label.clone(),
                     bind_group_layouts: Cow::from(&bind_group_layouts),
                     immediate_size: desc.immediate_size,
                 };
 
-                let pipeline_layout = device
-                    .create_pipeline_layout(&resolved_desc)
-                    .expect("create_pipeline_layout error");
+                let pipeline_layout = device.create_pipeline_layout(&resolved_desc);
                 self.pipeline_layouts.insert(id, pipeline_layout);
             }
-            Action::DestroyPipelineLayout(id) => {
+            Action::DropPipelineLayout(id) => {
                 self.pipeline_layouts
                     .remove(&id)
                     .expect("invalid pipeline layout");
             }
             Action::CreateBindGroup(id, desc) => {
                 let resolved_desc = self.resolve_bind_group_descriptor(desc);
-                let bind_group = device
-                    .create_bind_group(resolved_desc)
-                    .expect("create_bind_group error");
+                let bind_group = device.create_bind_group(&resolved_desc);
                 self.bind_groups.insert(id, bind_group);
             }
-            Action::DestroyBindGroup(id) => {
+            Action::DropBindGroup(id) => {
                 let _bind_group = self.bind_groups.remove(&id).expect("invalid bind group");
             }
             Action::CreateShaderModule { id, desc, data } => {
@@ -282,16 +269,14 @@ impl Player {
                         data.kind()
                     );
                 };
-                match device.create_shader_module(&desc, source) {
-                    Ok(module) => self.shader_modules.insert(id, module),
-                    Err(e) => panic!("shader compilation error:\n---{code}\n---\n{e}"),
-                };
+                let shader = device.create_shader_module(&desc, source);
+                self.shader_modules.insert(id, shader);
             }
             Action::CreateShaderModulePassthrough {
                 id,
                 data,
                 label,
-                num_workgroups,
+                entry_points,
             } => {
                 let spirv = data.iter().find_map(|a| {
                     if a.kind() == DataKind::Spv {
@@ -303,27 +288,33 @@ impl Player {
                         None
                     }
                 });
-                let dxil = data
-                    .iter()
-                    .find_map(|a| (a.kind() == DataKind::Dxil).then(|| loader.load(a)));
-                let hlsl = data
-                    .iter()
-                    .find_map(|a| (a.kind() == DataKind::Hlsl).then(|| loader.load_utf8(a)));
-                let metallib = data
-                    .iter()
-                    .find_map(|a| (a.kind() == DataKind::MetalLib).then(|| loader.load(a)));
-                let msl = data
-                    .iter()
-                    .find_map(|a| (a.kind() == DataKind::Msl).then(|| loader.load_utf8(a)));
-                let glsl = data
-                    .iter()
-                    .find_map(|a| (a.kind() == DataKind::Glsl).then(|| loader.load_utf8(a)));
-                let wgsl = data
-                    .iter()
-                    .find_map(|a| (a.kind() == DataKind::Wgsl).then(|| loader.load_utf8(a)));
+                let dxil = data.iter().find_map(|a| {
+                    (a.kind() == DataKind::Dxil).then(|| Cow::Owned(loader.load(a).into_owned()))
+                });
+                let hlsl = data.iter().find_map(|a| {
+                    (a.kind() == DataKind::Hlsl)
+                        .then(|| Cow::Owned(loader.load_utf8(a).into_owned()))
+                });
+                let metallib = data.iter().find_map(|a| {
+                    (a.kind() == DataKind::MetalLib)
+                        .then(|| Cow::Owned(loader.load(a).into_owned()))
+                });
+                let msl = data.iter().find_map(|a| {
+                    (a.kind() == DataKind::Msl)
+                        .then(|| Cow::Owned(loader.load_utf8(a).into_owned()))
+                });
+                let glsl = data.iter().find_map(|a| {
+                    (a.kind() == DataKind::Glsl)
+                        .then(|| Cow::Owned(loader.load_utf8(a).into_owned()))
+                });
+                let wgsl = data.iter().find_map(|a| {
+                    (a.kind() == DataKind::Wgsl)
+                        .then(|| Cow::Owned(loader.load_utf8(a).into_owned()))
+                });
+
                 let desc = wgt::CreateShaderModuleDescriptorPassthrough {
                     label,
-                    num_workgroups,
+                    entry_points,
 
                     spirv,
                     dxil,
@@ -333,12 +324,10 @@ impl Player {
                     glsl,
                     wgsl,
                 };
-                match unsafe { device.create_shader_module_passthrough(&desc) } {
-                    Ok(module) => self.shader_modules.insert(id, module),
-                    Err(e) => panic!("shader compilation error:\n{e}"),
-                };
+                let shader = unsafe { device.create_shader_module_passthrough(&desc) };
+                self.shader_modules.insert(id, shader);
             }
-            Action::DestroyShaderModule(id) => {
+            Action::DropShaderModule(id) => {
                 self.shader_modules
                     .remove(&id)
                     .expect("invalid shader module");
@@ -346,14 +335,9 @@ impl Player {
             Action::CreateComputePipeline { id, desc } => {
                 let resolved_desc = self.resolve_compute_pipeline_descriptor(desc);
                 let pipeline = device.create_compute_pipeline(resolved_desc);
-                process_result(
-                    "create_compute_pipeline",
-                    &mut self.compute_pipelines,
-                    id,
-                    pipeline,
-                );
+                self.compute_pipelines.insert(id, pipeline);
             }
-            Action::DestroyComputePipeline(id) => {
+            Action::DropComputePipeline(id) => {
                 self.compute_pipelines
                     .remove(&id)
                     .expect("invalid compute pipeline");
@@ -364,23 +348,28 @@ impl Player {
                 // pipeline or a mesh shading pipeline.
                 let resolved_desc = self.resolve_render_pipeline_descriptor(desc);
                 let pipeline = device.create_render_pipeline(resolved_desc);
-                process_result(
-                    "create_render_pipeline",
-                    &mut self.render_pipelines,
-                    id,
-                    pipeline,
-                );
+                self.render_pipelines.insert(id, pipeline);
             }
-            Action::DestroyRenderPipeline(id) => {
+            Action::DropRenderPipeline(id) => {
                 self.render_pipelines
                     .remove(&id)
                     .expect("invalid render pipeline");
             }
+            Action::CreateRayTracingPipeline { id, desc } => {
+                let descriptor = self.resolve_ray_tracing_pipeline_descriptor(desc);
+                let (rt_pipeline, _error) = device.create_ray_tracing_pipeline(descriptor);
+                self.ray_tracing_pipelines.insert(id, rt_pipeline);
+            }
+            Action::DropRayTracingPipeline(id) => {
+                self.ray_tracing_pipelines
+                    .remove(&id)
+                    .expect("invalid ray tracing pipeline");
+            }
             Action::CreatePipelineCache { id, desc } => {
-                let cache = unsafe { device.create_pipeline_cache(&desc) }.unwrap();
+                let (cache, _error) = unsafe { device.create_pipeline_cache(&desc) };
                 self.pipeline_caches.insert(id, cache);
             }
-            Action::DestroyPipelineCache(id) => {
+            Action::DropPipelineCache(id) => {
                 self.pipeline_caches
                     .remove(&id)
                     .expect("invalid pipeline cache");
@@ -388,18 +377,20 @@ impl Player {
             Action::CreateRenderBundle { .. } => {
                 unimplemented!("traced render bundles are not supported");
             }
-            Action::DestroyRenderBundle(id) => {
+            Action::DropRenderBundle(id) => {
                 self.render_bundles
                     .remove(&id)
                     .expect("invalid render bundle");
             }
             Action::CreateQuerySet { id, desc } => {
-                let query_set = device
-                    .create_query_set(&desc)
-                    .expect("create_query_set error");
+                let query_set = device.create_query_set(&desc);
                 self.query_sets.insert(id, query_set);
             }
             Action::DestroyQuerySet(id) => {
+                let query_set = self.query_sets.get(&id).expect("invalid query set");
+                query_set.destroy();
+            }
+            Action::DropQuerySet(id) => {
                 self.query_sets.remove(&id).expect("invalid query set");
             }
             Action::WriteBuffer {
@@ -412,12 +403,15 @@ impl Player {
                 let buffer = self.resolve_buffer_id(id);
                 let bin = loader.load(&data);
                 if queued {
-                    queue
-                        .write_buffer(buffer, offset, &bin[..size.try_into().unwrap()])
-                        .expect("Queue::write_buffer error");
+                    queue.write_buffer(buffer, offset, &bin[..size.try_into().unwrap()]);
                 } else {
                     device
-                        .set_buffer_data(&buffer, offset, &bin[..size.try_into().unwrap()])
+                        .set_buffer_data(
+                            &buffer,
+                            offset,
+                            &bin[..size.try_into().unwrap()],
+                            wgt::MapMode::Write,
+                        )
                         .expect("Device::set_buffer_data error");
                 }
             }
@@ -429,12 +423,10 @@ impl Player {
             } => {
                 let to = self.resolve_texel_copy_texture_info(to);
                 let bin = loader.load(&data);
-                queue
-                    .write_texture(to, &bin, &layout, &size)
-                    .expect("Queue::write_texture error");
+                queue.write_texture(to, &bin, &layout, &size);
             }
             Action::Submit(_index, ref commands) if commands.is_empty() => {
-                queue.submit(&[]).unwrap();
+                queue.submit(&[]);
             }
             Action::Submit(_index, commands) => {
                 let resolved_commands: Vec<_> = commands
@@ -442,7 +434,7 @@ impl Player {
                     .map(|cmd| self.resolve_command(cmd))
                     .collect();
                 let buffer = wgc::command::CommandBuffer::from_trace(device, resolved_commands);
-                queue.submit(&[buffer]).unwrap();
+                queue.submit(&[buffer]);
             }
             Action::FailedCommands {
                 commands,
@@ -462,17 +454,17 @@ impl Player {
                 panic!("Error recorded in trace: {error}");
             }
             Action::CreateBlas { id, desc, sizes } => {
-                let blas = device.create_blas(&desc, sizes).expect("create_blas error");
+                let (blas, _error) = device.create_blas(&desc, sizes);
                 self.blas_s.insert(id, blas);
             }
-            Action::DestroyBlas(id) => {
+            Action::DropBlas(id) => {
                 self.blas_s.remove(&id).expect("invalid blas");
             }
             Action::CreateTlas { id, desc } => {
-                let tlas = device.create_tlas(&desc).expect("create_tlas error");
+                let (tlas, _error) = device.create_tlas(&desc);
                 self.tlas_s.insert(id, tlas);
             }
-            Action::DestroyTlas(id) => {
+            Action::DropTlas(id) => {
                 self.tlas_s.remove(&id).expect("invalid tlas");
             }
         }
@@ -484,13 +476,24 @@ impl Player {
     pub fn get_surface_texture(
         &mut self,
         id: wgc::id::PointerId<wgc::id::markers::Texture>,
-        surface: &wgc::instance::Surface,
-    ) {
+        surface: &Arc<wgc::instance::Surface>,
+    ) -> wgt::SurfaceStatus {
+        static SURFACE_ERROR_COUNT: AtomicUsize = AtomicUsize::new(0);
         let frame = surface
             .get_current_texture()
             .expect("get_current_texture error");
-        let texture = frame.texture.expect("did not obtain a surface texture");
-        self.textures.insert(id, texture);
+        if matches!(
+            frame.status,
+            wgt::SurfaceStatus::Good | wgt::SurfaceStatus::Suboptimal
+        ) {
+            let texture = frame.texture.expect("did not obtain a surface texture");
+            self.textures.insert(id, texture);
+        } else {
+            log::warn!("getCurrentTexture returned {:?}", frame.status);
+            let prev_error_count = SURFACE_ERROR_COUNT.fetch_add(1, Ordering::SeqCst);
+            assert!(prev_error_count <= 10, "Too many surface errors, giving up",);
+        }
+        frame.status
     }
 
     pub fn resolve_buffer_id(
@@ -594,6 +597,16 @@ impl Player {
             .clone()
     }
 
+    fn resolve_ray_tracing_pipeline_id(
+        &self,
+        id: wgc::id::PointerId<wgc::id::markers::RayTracingPipeline>,
+    ) -> Arc<wgc::ray_tracing_pipeline::RayTracingPipeline> {
+        self.ray_tracing_pipelines
+            .get(&id)
+            .expect("invalid ray tracing pipeline")
+            .clone()
+    }
+
     fn resolve_pipeline_cache_id(
         &self,
         id: wgc::id::PointerId<wgc::id::markers::PipelineCache>,
@@ -650,11 +663,11 @@ impl Player {
     fn resolve_compute_pipeline_descriptor<'a>(
         &self,
         desc: wgc::device::trace::TraceComputePipelineDescriptor<'a>,
-    ) -> wgc::pipeline::ResolvedComputePipelineDescriptor<'a> {
-        wgc::pipeline::ResolvedComputePipelineDescriptor {
+    ) -> wgc::pipeline::ComputePipelineDescriptor<'a> {
+        wgc::pipeline::ComputePipelineDescriptor {
             label: desc.label,
             layout: desc.layout.map(|id| self.resolve_pipeline_layout_id(id)),
-            stage: wgc::pipeline::ResolvedProgrammableStageDescriptor {
+            stage: wgc::pipeline::ProgrammableStageDescriptor {
                 module: self.resolve_shader_module_id(desc.stage.module),
                 entry_point: desc.stage.entry_point,
                 constants: desc.stage.constants,
@@ -672,23 +685,21 @@ impl Player {
 
         let vertex = match desc.vertex {
             wgc::pipeline::RenderPipelineVertexProcessor::Vertex(vertex_state) => {
-                wgc::pipeline::RenderPipelineVertexProcessor::Vertex(
-                    wgc::pipeline::ResolvedVertexState {
-                        stage: wgc::pipeline::ResolvedProgrammableStageDescriptor {
-                            module: self.resolve_shader_module_id(vertex_state.stage.module),
-                            entry_point: vertex_state.stage.entry_point,
-                            constants: vertex_state.stage.constants,
-                            zero_initialize_workgroup_memory: vertex_state
-                                .stage
-                                .zero_initialize_workgroup_memory,
-                        },
-                        buffers: vertex_state.buffers,
+                wgc::pipeline::RenderPipelineVertexProcessor::Vertex(wgc::pipeline::VertexState {
+                    stage: wgc::pipeline::ProgrammableStageDescriptor {
+                        module: self.resolve_shader_module_id(vertex_state.stage.module),
+                        entry_point: vertex_state.stage.entry_point,
+                        constants: vertex_state.stage.constants,
+                        zero_initialize_workgroup_memory: vertex_state
+                            .stage
+                            .zero_initialize_workgroup_memory,
                     },
-                )
+                    buffers: vertex_state.buffers,
+                })
             }
             wgc::pipeline::RenderPipelineVertexProcessor::Mesh(task_state, mesh_state) => {
-                let resolved_task = task_state.map(|task| wgc::pipeline::ResolvedTaskState {
-                    stage: wgc::pipeline::ResolvedProgrammableStageDescriptor {
+                let resolved_task = task_state.map(|task| wgc::pipeline::TaskState {
+                    stage: wgc::pipeline::ProgrammableStageDescriptor {
                         module: self.resolve_shader_module_id(task.stage.module),
                         entry_point: task.stage.entry_point,
                         constants: task.stage.constants,
@@ -697,8 +708,8 @@ impl Player {
                             .zero_initialize_workgroup_memory,
                     },
                 });
-                let resolved_mesh = wgc::pipeline::ResolvedMeshState {
-                    stage: wgc::pipeline::ResolvedProgrammableStageDescriptor {
+                let resolved_mesh = wgc::pipeline::MeshState {
+                    stage: wgc::pipeline::ProgrammableStageDescriptor {
                         module: self.resolve_shader_module_id(mesh_state.stage.module),
                         entry_point: mesh_state.stage.entry_point,
                         constants: mesh_state.stage.constants,
@@ -713,8 +724,8 @@ impl Player {
 
         let fragment = desc
             .fragment
-            .map(|fragment_state| wgc::pipeline::ResolvedFragmentState {
-                stage: wgc::pipeline::ResolvedProgrammableStageDescriptor {
+            .map(|fragment_state| wgc::pipeline::FragmentState {
+                stage: wgc::pipeline::ProgrammableStageDescriptor {
                     module: self.resolve_shader_module_id(fragment_state.stage.module),
                     entry_point: fragment_state.stage.entry_point,
                     constants: fragment_state.stage.constants,
@@ -738,13 +749,68 @@ impl Player {
         }
     }
 
+    fn resolve_ray_tracing_pipeline_descriptor<'a>(
+        &self,
+        desc: wgc::device::trace::TraceRayTracingPipelineDescriptor<'a>,
+    ) -> wgc::ray_tracing_pipeline::RayTracingPipelineDescriptor<'a> {
+        let layout = desc.layout.map(|id| self.resolve_pipeline_layout_id(id));
+
+        wgc::ray_tracing_pipeline::RayTracingPipelineDescriptor {
+            label: desc.label,
+            layout,
+            cache: desc.cache.map(|id| self.resolve_pipeline_cache_id(id)),
+            ray_generation: wgc::pipeline::ProgrammableStageDescriptor {
+                module: self.resolve_shader_module_id(desc.ray_generation.module),
+                entry_point: desc.ray_generation.entry_point,
+                constants: desc.ray_generation.constants,
+                zero_initialize_workgroup_memory: desc
+                    .ray_generation
+                    .zero_initialize_workgroup_memory,
+            },
+            miss: wgc::pipeline::ProgrammableStageDescriptor {
+                module: self.resolve_shader_module_id(desc.miss.module),
+                entry_point: desc.miss.entry_point,
+                constants: desc.miss.constants,
+                zero_initialize_workgroup_memory: desc.miss.zero_initialize_workgroup_memory,
+            },
+            intersections: desc
+                .intersections
+                .into_iter()
+                .map(|intersections| match intersections {
+                    wgc::ray_tracing_pipeline::RayTracingIntersectionDescriptor::Triangle {
+                        closest_hit,
+                        any_hit,
+                    } => wgc::ray_tracing_pipeline::RayTracingIntersectionDescriptor::Triangle {
+                        closest_hit: wgc::pipeline::ProgrammableStageDescriptor {
+                            module: self.resolve_shader_module_id(closest_hit.module),
+                            entry_point: closest_hit.entry_point,
+                            constants: closest_hit.constants,
+                            zero_initialize_workgroup_memory: closest_hit
+                                .zero_initialize_workgroup_memory,
+                        },
+                        any_hit: any_hit.map(|any_hit| {
+                            wgc::pipeline::ProgrammableStageDescriptor {
+                                module: self.resolve_shader_module_id(any_hit.module),
+                                entry_point: any_hit.entry_point,
+                                constants: any_hit.constants,
+                                zero_initialize_workgroup_memory: any_hit
+                                    .zero_initialize_workgroup_memory,
+                            }
+                        }),
+                    },
+                })
+                .collect(),
+            max_recursion_depth: desc.max_recursion_depth,
+        }
+    }
+
     fn resolve_bind_group_descriptor<'a>(
         &self,
         desc: wgc::device::trace::TraceBindGroupDescriptor<'a>,
-    ) -> wgc::binding_model::ResolvedBindGroupDescriptor<'a> {
+    ) -> wgc::binding_model::BindGroupDescriptor<'a> {
         let layout = self.resolve_bind_group_layout_id(desc.layout);
 
-        let entries: Vec<wgc::binding_model::ResolvedBindGroupEntry> = desc
+        let entries: Vec<wgc::binding_model::BindGroupEntry> = desc
             .entries
             .to_vec()
             .into_iter()
@@ -752,8 +818,8 @@ impl Player {
                 let resource = match entry.resource {
                     BindingResource::Buffer(buffer_binding) => {
                         let buffer = self.resolve_buffer_id(buffer_binding.buffer);
-                        wgc::binding_model::ResolvedBindingResource::Buffer(
-                            wgc::binding_model::ResolvedBufferBinding {
+                        wgc::binding_model::BindingResource::Buffer(
+                            wgc::binding_model::BufferBinding {
                                 buffer,
                                 offset: buffer_binding.offset,
                                 size: buffer_binding.size,
@@ -766,20 +832,20 @@ impl Player {
                             .into_iter()
                             .map(|bb| {
                                 let buffer = self.resolve_buffer_id(bb.buffer);
-                                wgc::binding_model::ResolvedBufferBinding {
+                                wgc::binding_model::BufferBinding {
                                     buffer,
                                     offset: bb.offset,
                                     size: bb.size,
                                 }
                             })
                             .collect();
-                        wgc::binding_model::ResolvedBindingResource::BufferArray(Cow::Owned(
+                        wgc::binding_model::BindingResource::BufferArray(Cow::Owned(
                             resolved_buffers,
                         ))
                     }
                     BindingResource::Sampler(sampler_id) => {
                         let sampler = self.resolve_sampler_id(sampler_id);
-                        wgc::binding_model::ResolvedBindingResource::Sampler(sampler)
+                        wgc::binding_model::BindingResource::Sampler(sampler)
                     }
                     BindingResource::SamplerArray(sampler_ids) => {
                         let resolved_samplers: Vec<_> = sampler_ids
@@ -787,13 +853,13 @@ impl Player {
                             .into_iter()
                             .map(|id| self.resolve_sampler_id(id))
                             .collect();
-                        wgc::binding_model::ResolvedBindingResource::SamplerArray(Cow::Owned(
+                        wgc::binding_model::BindingResource::SamplerArray(Cow::Owned(
                             resolved_samplers,
                         ))
                     }
                     BindingResource::TextureView(texture_view_id) => {
                         let texture_view = self.resolve_texture_view_id(texture_view_id);
-                        wgc::binding_model::ResolvedBindingResource::TextureView(texture_view)
+                        wgc::binding_model::BindingResource::TextureView(texture_view)
                     }
                     BindingResource::TextureViewArray(texture_view_ids) => {
                         let resolved_views: Vec<_> = texture_view_ids
@@ -801,13 +867,13 @@ impl Player {
                             .into_iter()
                             .map(|id| self.resolve_texture_view_id(id))
                             .collect();
-                        wgc::binding_model::ResolvedBindingResource::TextureViewArray(Cow::Owned(
+                        wgc::binding_model::BindingResource::TextureViewArray(Cow::Owned(
                             resolved_views,
                         ))
                     }
                     BindingResource::AccelerationStructure(tlas_id) => {
                         let tlas = self.resolve_tlas_id(tlas_id);
-                        wgc::binding_model::ResolvedBindingResource::AccelerationStructure(tlas)
+                        wgc::binding_model::BindingResource::AccelerationStructure(tlas)
                     }
                     BindingResource::AccelerationStructureArray(tlas_ids) => {
                         let resolved_tlas: Vec<_> = tlas_ids
@@ -815,27 +881,25 @@ impl Player {
                             .into_iter()
                             .map(|id| self.resolve_tlas_id(id))
                             .collect();
-                        wgc::binding_model::ResolvedBindingResource::AccelerationStructureArray(
-                            Cow::Owned(resolved_tlas),
-                        )
+                        wgc::binding_model::BindingResource::AccelerationStructureArray(Cow::Owned(
+                            resolved_tlas,
+                        ))
                     }
                     BindingResource::ExternalTexture(external_texture_id) => {
                         let external_texture =
                             self.resolve_external_texture_id(external_texture_id);
-                        wgc::binding_model::ResolvedBindingResource::ExternalTexture(
-                            external_texture,
-                        )
+                        wgc::binding_model::BindingResource::ExternalTexture(external_texture)
                     }
                 };
 
-                wgc::binding_model::ResolvedBindGroupEntry {
+                wgc::binding_model::BindGroupEntry {
                     binding: entry.binding,
                     resource,
                 }
             })
             .collect();
 
-        wgc::binding_model::ResolvedBindGroupDescriptor {
+        wgc::binding_model::BindGroupDescriptor {
             label: desc.label.clone(),
             layout,
             entries: entries.into(),
@@ -930,6 +994,9 @@ impl Player {
                 occlusion_query_set: occlusion_query_set.map(|qs| self.resolve_query_set_id(qs)),
                 multiview_mask,
             },
+            Command::RunRayTracingPass { pass } => Command::RunRayTracingPass {
+                pass: self.resolve_ray_tracing_pass(pass),
+            },
             Command::BuildAccelerationStructures { blas, tlas } => {
                 Command::BuildAccelerationStructures {
                     blas: blas
@@ -982,7 +1049,6 @@ impl Player {
             error,
             commands,
             dynamic_offsets,
-            immediates_data,
             string_data,
         } = pass;
 
@@ -994,7 +1060,6 @@ impl Player {
                 .map(|cmd| self.resolve_compute_command(cmd))
                 .collect(),
             dynamic_offsets,
-            immediates_data,
             string_data,
         }
     }
@@ -1008,7 +1073,6 @@ impl Player {
             error,
             commands,
             dynamic_offsets,
-            immediates_data,
             string_data,
         } = pass;
 
@@ -1020,7 +1084,30 @@ impl Player {
                 .map(|cmd| self.resolve_render_command(cmd))
                 .collect(),
             dynamic_offsets,
-            immediates_data,
+            string_data,
+        }
+    }
+
+    fn resolve_ray_tracing_pass(
+        &self,
+        pass: BasePass<wgc::command::RayTracingCommand<PointerReferences>, Infallible>,
+    ) -> BasePass<wgc::command::RayTracingCommand<ArcReferences>, Infallible> {
+        let BasePass {
+            label,
+            error,
+            commands,
+            dynamic_offsets,
+            string_data,
+        } = pass;
+
+        BasePass {
+            label,
+            error,
+            commands: commands
+                .into_iter()
+                .map(|cmd| self.resolve_ray_tracing_command(cmd))
+                .collect(),
+            dynamic_offsets,
             string_data,
         }
     }
@@ -1041,17 +1128,9 @@ impl Player {
                 bind_group: bind_group.map(|bg| self.resolve_bind_group_id(bg)),
             },
             C::SetPipeline(id) => C::SetPipeline(self.resolve_compute_pipeline_id(id)),
-            C::SetImmediate {
-                offset,
-                size_bytes,
-                values_offset,
-            } => C::SetImmediate {
-                offset,
-                size_bytes,
-                values_offset,
-            },
-            C::Dispatch(groups) => C::Dispatch(groups),
-            C::DispatchIndirect { buffer, offset } => C::DispatchIndirect {
+            C::SetImmediate { offset, data } => C::SetImmediate { offset, data },
+            C::DispatchWorkgroups(groups) => C::DispatchWorkgroups(groups),
+            C::DispatchWorkgroupsIndirect { buffer, offset } => C::DispatchWorkgroupsIndirect {
                 buffer: self.resolve_buffer_id(buffer),
                 offset,
             },
@@ -1073,6 +1152,26 @@ impl Player {
                 query_index,
             },
             C::EndPipelineStatisticsQuery => C::EndPipelineStatisticsQuery,
+            C::TransitionResources {
+                buffer_transitions,
+                texture_transitions,
+            } => C::TransitionResources {
+                buffer_transitions: buffer_transitions
+                    .into_iter()
+                    .map(|buffer_transition| wgt::BufferTransition {
+                        buffer: self.resolve_buffer_id(buffer_transition.buffer),
+                        state: buffer_transition.state,
+                    })
+                    .collect(),
+                texture_transitions: texture_transitions
+                    .into_iter()
+                    .map(|texture_transition| wgt::TextureTransition {
+                        texture: self.resolve_texture_view_id(texture_transition.texture),
+                        selector: texture_transition.selector,
+                        state: texture_transition.state,
+                    })
+                    .collect(),
+            },
         }
     }
 
@@ -1110,7 +1209,7 @@ impl Player {
                 size,
             } => C::SetVertexBuffer {
                 slot,
-                buffer: self.resolve_buffer_id(buffer),
+                buffer: buffer.map(|buffer| self.resolve_buffer_id(buffer)),
                 offset,
                 size,
             },
@@ -1126,15 +1225,7 @@ impl Player {
                 depth_max,
             },
             C::SetScissor(rect) => C::SetScissor(rect),
-            C::SetImmediate {
-                offset,
-                size_bytes,
-                values_offset,
-            } => C::SetImmediate {
-                offset,
-                size_bytes,
-                values_offset,
-            },
+            C::SetImmediate { offset, data } => C::SetImmediate { offset, data },
             C::Draw {
                 vertex_count,
                 instance_count,
@@ -1222,6 +1313,34 @@ impl Player {
         }
     }
 
+    fn resolve_ray_tracing_command(
+        &self,
+        command: wgc::command::RayTracingCommand<PointerReferences>,
+    ) -> wgc::command::RayTracingCommand<ArcReferences> {
+        use wgc::command::RayTracingCommand as C;
+        match command {
+            C::SetBindGroup {
+                index,
+                num_dynamic_offsets,
+                bind_group,
+            } => C::SetBindGroup {
+                index,
+                num_dynamic_offsets,
+                bind_group: bind_group.map(|bg| self.resolve_bind_group_id(bg)),
+            },
+            C::SetPipeline(id) => C::SetPipeline(self.resolve_ray_tracing_pipeline_id(id)),
+            C::SetImmediate { offset, data } => C::SetImmediate { offset, data },
+            C::TraceRays(groups) => C::TraceRays(groups),
+            C::TraceRaysIndirect { buffer, offset } => C::TraceRaysIndirect {
+                buffer: self.resolve_buffer_id(buffer),
+                offset,
+            },
+            C::PushDebugGroup { color, len } => C::PushDebugGroup { color, len },
+            C::PopDebugGroup => C::PopDebugGroup,
+            C::InsertDebugMarker { color, len } => C::InsertDebugMarker { color, len },
+        }
+    }
+
     fn resolve_pass_timestamp_writes(
         &self,
         writes: wgc::command::PassTimestampWrites<PointerId<wgc::id::markers::QuerySet>>,
@@ -1305,6 +1424,13 @@ impl Player {
                         .collect(),
                 )
             }
+            wgc::ray_tracing::OwnedBlasGeometries::AabbGeometries(geos) => {
+                wgc::ray_tracing::OwnedBlasGeometries::AabbGeometries(
+                    geos.into_iter()
+                        .map(|geo| self.resolve_blas_aabb_geometry(geo))
+                        .collect(),
+                )
+            }
         }
     }
 
@@ -1326,6 +1452,18 @@ impl Player {
         }
     }
 
+    fn resolve_blas_aabb_geometry(
+        &self,
+        geometry: wgc::ray_tracing::OwnedBlasAabbGeometry<PointerReferences>,
+    ) -> wgc::ray_tracing::OwnedBlasAabbGeometry<ArcReferences> {
+        wgc::ray_tracing::OwnedBlasAabbGeometry {
+            size: geometry.size,
+            stride: geometry.stride,
+            aabb_buffer: self.resolve_buffer_id(geometry.aabb_buffer),
+            primitive_offset: geometry.primitive_offset,
+        }
+    }
+
     fn resolve_tlas_instance(
         &self,
         instance: wgc::ray_tracing::OwnedTlasInstance<PointerReferences>,
@@ -1335,6 +1473,8 @@ impl Player {
             transform: instance.transform,
             custom_data: instance.custom_data,
             mask: instance.mask,
+            intersection_index: instance.intersection_index,
+            flags: instance.flags,
         }
     }
 

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use wgpu_test::{gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters};
+use wgpu_test::{apply, gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters};
 
 pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
     vec.push(BGRA8_UNORM_STORAGE);
@@ -17,7 +17,7 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>) {
 }
 ";
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static BGRA8_UNORM_STORAGE: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -42,6 +42,7 @@ static BGRA8_UNORM_STORAGE: GpuTestConfiguration = GpuTestConfiguration::new()
             format: wgpu::TextureFormat::Bgra8Unorm,
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -54,6 +55,7 @@ static BGRA8_UNORM_STORAGE: GpuTestConfiguration = GpuTestConfiguration::new()
             base_array_layer: 0,
             mip_level_count: Some(1),
             array_layer_count: Some(1),
+            swizzle: wgpu::TextureComponentSwizzle::default(),
         });
 
         let readback_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -151,7 +153,7 @@ static BGRA8_UNORM_STORAGE: GpuTestConfiguration = GpuTestConfiguration::new()
             .unwrap();
 
         {
-            let texels = buffer_slice.get_mapped_range();
+            let texels = buffer_slice.get_mapped_range().unwrap();
             assert_eq!(texels.len(), 256 * 256 * 4);
             for texel in texels.chunks(4) {
                 assert_eq!(texel[0], 255); // b

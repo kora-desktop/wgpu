@@ -7,6 +7,11 @@ use crate::front::wgsl::parse::ast;
 use crate::front::wgsl::{Error, Result};
 use crate::{Handle, Span};
 
+/// <https://www.w3.org/TR/WGSL/#limits>
+///
+/// Maximum number of elements in value constructor expression of array type 2047
+const MAX_ARRAY_CONSTRUCTOR_ELEMENTS: usize = 2047;
+
 /// A [`constructor built-in function`].
 ///
 /// WGSL has two types of such functions:
@@ -114,6 +119,20 @@ impl<'source> Lowerer<'source, '_> {
     ) -> Result<'source, Handle<crate::Expression>> {
         use crate::proc::TypeResolution as Tr;
 
+        let is_array_constructor = match constructor {
+            Constructor::PartialArray => true,
+            Constructor::Type(ty) => {
+                matches!(&ctx.module.types[ty].inner, crate::TypeInner::Array { .. })
+            }
+            _ => false,
+        };
+        if is_array_constructor && components.len() > MAX_ARRAY_CONSTRUCTOR_ELEMENTS {
+            let span = ctx
+                .ast_expressions
+                .get_span(components[MAX_ARRAY_CONSTRUCTOR_ELEMENTS]);
+            return Err(Box::new(Error::ArrayConstructorTooManyElements(span)));
+        }
+
         let components = match *components {
             [] => Components::None,
             [component] => {
@@ -193,8 +212,7 @@ impl<'source> Lowerer<'source, '_> {
             ) => {
                 expr = crate::Expression::As {
                     expr: component,
-                    kind: scalar.kind,
-                    convert: Some(scalar.width),
+                    target: scalar,
                 };
             }
 
@@ -215,8 +233,7 @@ impl<'source> Lowerer<'source, '_> {
             ) if dst_size == src_size => {
                 expr = crate::Expression::As {
                     expr: component,
-                    kind: dst_scalar.kind,
-                    convert: Some(dst_scalar.width),
+                    target: dst_scalar,
                 };
             }
 
@@ -258,8 +275,7 @@ impl<'source> Lowerer<'source, '_> {
             ) if dst_columns == src_columns && dst_rows == src_rows => {
                 expr = crate::Expression::As {
                     expr: component,
-                    kind: dst_scalar.kind,
-                    convert: Some(dst_scalar.width),
+                    target: dst_scalar,
                 };
             }
 
@@ -527,15 +543,25 @@ impl<'source> Lowerer<'source, '_> {
 
                 let base = ctx.register_type(components[0])?;
 
+                ctx.layouter.update(ctx.module.to_ctx()).map_err(|err| {
+                    let crate::proc::LayoutErrorInner::TooLarge = err.inner else {
+                        unreachable!("unexpected layout error: {err:?}");
+                    };
+                    // This error could be for any type that was pending layout. Lots of
+                    // type definitions don't get spans, so the error message may not be
+                    // very useful.
+                    Box::new(Error::TypeTooLarge {
+                        span: ctx.module.types.get_span(err.ty),
+                    })
+                })?;
+                let stride = ctx.layouter[base].to_stride();
+
                 let inner = crate::TypeInner::Array {
                     base,
                     size: crate::ArraySize::Constant(
                         NonZeroU32::new(u32::try_from(components.len()).unwrap()).unwrap(),
                     ),
-                    stride: {
-                        ctx.layouter.update(ctx.module.to_ctx()).unwrap();
-                        ctx.layouter[base].to_stride()
-                    },
+                    stride,
                 };
                 let ty = ctx.ensure_type_exists(inner);
 

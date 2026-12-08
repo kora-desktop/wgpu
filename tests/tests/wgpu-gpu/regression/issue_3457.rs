@@ -1,4 +1,4 @@
-use wgpu_test::{gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters};
+use wgpu_test::{apply, gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters};
 
 use wgpu::*;
 
@@ -18,7 +18,7 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
 ///
 /// We use non-consecutive vertex attribute locations (0 and 5) in order to also test
 /// that we unset the correct locations (see PR #3706).
-#[gpu_test]
+#[apply(gpu_test!)]
 static PASS_RESET_VERTEX_BUFFER: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().enable_noop())
     .run_async(|ctx| async move {
@@ -59,16 +59,16 @@ static PASS_RESET_VERTEX_BUFFER: GpuTestConfiguration = GpuTestConfiguration::ne
                     entry_point: Some("double_buffer_vert"),
                     compilation_options: Default::default(),
                     buffers: &[
-                        VertexBufferLayout {
+                        Some(VertexBufferLayout {
                             array_stride: 16,
                             step_mode: VertexStepMode::Vertex,
                             attributes: &vertex_attr_array![0 => Float32x4],
-                        },
-                        VertexBufferLayout {
+                        }),
+                        Some(VertexBufferLayout {
                             array_stride: 4,
                             step_mode: VertexStepMode::Vertex,
                             attributes: &vertex_attr_array![5 => Float32],
-                        },
+                        }),
                     ],
                 },
                 primitive: PrimitiveState::default(),
@@ -97,11 +97,11 @@ static PASS_RESET_VERTEX_BUFFER: GpuTestConfiguration = GpuTestConfiguration::ne
                     module: &module,
                     entry_point: Some("single_buffer_vert"),
                     compilation_options: Default::default(),
-                    buffers: &[VertexBufferLayout {
+                    buffers: &[Some(VertexBufferLayout {
                         array_stride: 16,
                         step_mode: VertexStepMode::Vertex,
                         attributes: &vertex_attr_array![0 => Float32x4],
-                    }],
+                    })],
                 },
                 primitive: PrimitiveState::default(),
                 depth_stencil: None,
@@ -135,6 +135,7 @@ static PASS_RESET_VERTEX_BUFFER: GpuTestConfiguration = GpuTestConfiguration::ne
                 format: TextureFormat::Rgba8Unorm,
                 usage: TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&TextureViewDescriptor::default());
 

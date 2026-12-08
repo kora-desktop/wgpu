@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering;
 use arrayvec::ArrayVec;
 use glow::HasContext;
 
-use super::{conv::is_layered_target, lock, Command as C, PrivateCapabilities};
+use super::{conv::is_layered_target, Command as C, PrivateCapabilities};
 
 const DEBUG_ID: u32 = 0;
 
@@ -193,7 +193,7 @@ impl super::Queue {
         &self,
         gl: &glow::Context,
         command: &C,
-        #[cfg_attr(target_arch = "wasm32", allow(unused))] data_bytes: &[u8],
+        #[cfg_attr(target_family = "wasm", allow(unused))] data_bytes: &[u8],
         queries: &[glow::Query],
     ) {
         match *command {
@@ -345,11 +345,15 @@ impl super::Queue {
                     // > source
                     //
                     // Instead, we'll upload zeroes into the buffer.
-                    let can_use_zero_buffer = self
+                    let can_use_zero_buffer = !self
                         .shared
-                        .private_caps
-                        .contains(PrivateCapabilities::INDEX_BUFFER_ROLE_CHANGE)
-                        || dst_target != glow::ELEMENT_ARRAY_BUFFER;
+                        .workarounds
+                        .contains(super::Workarounds::AVOID_COPY_BUFFER_SUB_DATA)
+                        && (self
+                            .shared
+                            .private_caps
+                            .contains(PrivateCapabilities::INDEX_BUFFER_ROLE_CHANGE)
+                            || dst_target != glow::ELEMENT_ARRAY_BUFFER);
 
                     if can_use_zero_buffer {
                         unsafe { gl.bind_buffer(glow::COPY_READ_BUFFER, Some(self.zero_buffer)) };
@@ -370,14 +374,25 @@ impl super::Queue {
                         }
                     } else {
                         unsafe { gl.bind_buffer(dst_target, Some(buffer)) };
-                        let zeroes = vec![0u8; (range.end - range.start) as usize];
-                        unsafe {
-                            gl.buffer_sub_data_u8_slice(dst_target, range.start as i32, &zeroes)
-                        };
+                        let size = (range.end - range.start).min(super::ZERO_BUFFER_SIZE as u64);
+                        let zeroes = vec![0u8; size as usize];
+                        let mut dst_offset = range.start;
+                        while dst_offset < range.end {
+                            let size = (range.end - dst_offset).min(size) as usize;
+                            unsafe {
+                                gl.buffer_sub_data_u8_slice(
+                                    dst_target,
+                                    dst_offset as i32,
+                                    &zeroes[..size],
+                                )
+                            };
+                            dst_offset += size as u64;
+                        }
                     }
                 }
                 None => {
-                    lock(dst.data.as_ref().unwrap()).as_mut_slice()
+                    let mut map_state = dst.map_state.lock();
+                    map_state.data.as_mut().unwrap().as_mut_slice()
                         [range.start as usize..range.end as usize]
                         .fill(0);
                 }
@@ -405,6 +420,31 @@ impl super::Queue {
                 };
                 let size = copy.size.get() as usize;
                 match (src.raw, dst.raw) {
+                    (Some(ref src), Some(ref dst))
+                        if self
+                            .shared
+                            .workarounds
+                            .contains(super::Workarounds::AVOID_COPY_BUFFER_SUB_DATA) =>
+                    {
+                        let mut data = vec![0u8; size];
+                        unsafe { gl.bind_buffer(copy_src_target, Some(*src)) };
+                        unsafe {
+                            self.shared.get_buffer_sub_data(
+                                gl,
+                                copy_src_target,
+                                copy.src_offset as i32,
+                                &mut data,
+                            )
+                        };
+                        unsafe { gl.bind_buffer(copy_dst_target, Some(*dst)) };
+                        unsafe {
+                            gl.buffer_sub_data_u8_slice(
+                                copy_dst_target,
+                                copy.dst_offset as i32,
+                                &data,
+                            )
+                        };
+                    }
                     (Some(ref src), Some(ref dst)) => {
                         unsafe { gl.bind_buffer(copy_src_target, Some(*src)) };
                         unsafe { gl.bind_buffer(copy_dst_target, Some(*dst)) };
@@ -419,8 +459,8 @@ impl super::Queue {
                         };
                     }
                     (Some(src), None) => {
-                        let mut data = lock(dst.data.as_ref().unwrap());
-                        let dst_data = &mut data.as_mut_slice()
+                        let mut map_state = dst.map_state.lock();
+                        let dst_data = &mut map_state.data.as_mut().unwrap().as_mut_slice()
                             [copy.dst_offset as usize..copy.dst_offset as usize + size];
 
                         unsafe { gl.bind_buffer(copy_src_target, Some(src)) };
@@ -434,8 +474,8 @@ impl super::Queue {
                         };
                     }
                     (None, Some(dst)) => {
-                        let data = lock(src.data.as_ref().unwrap());
-                        let src_data = &data.as_slice()
+                        let map_state = src.map_state.lock();
+                        let src_data = &map_state.data.as_ref().unwrap().as_slice()
                             [copy.src_offset as usize..copy.src_offset as usize + size];
                         unsafe { gl.bind_buffer(copy_dst_target, Some(dst)) };
                         unsafe {
@@ -536,7 +576,6 @@ impl super::Queue {
                                 v,
                             );
                         },
-                        #[cfg(web_sys_unstable_apis)]
                         wgt::ExternalImageSource::VideoFrame(ref v) => unsafe {
                             gl.tex_sub_image_3d_with_video_frame(
                                 dst_target,
@@ -582,7 +621,28 @@ impl super::Queue {
                                 c,
                             );
                         },
-                        wgt::ExternalImageSource::OffscreenCanvas(_) => unreachable!(),
+                        wgt::ExternalImageSource::OffscreenCanvas(ref c) => unsafe {
+                            // WebGL2's `texSubImage3D` accepts any `TexImageSource`,
+                            // including `OffscreenCanvas`, but web-sys 0.3.x generates
+                            // no typed overload for it. Re-wrap the same JS object as
+                            // `HtmlCanvasElement` — a type-erased pass-through, not a
+                            // conversion; the browser dispatches on the real object.
+                            // Tracked in wasm-bindgen PR#5312.
+                            use wasm_bindgen::JsCast as _;
+                            gl.tex_sub_image_3d_with_html_canvas_element(
+                                dst_target,
+                                copy.dst_base.mip_level as i32,
+                                copy.dst_base.origin.x as i32,
+                                copy.dst_base.origin.y as i32,
+                                z_offset as i32,
+                                copy.size.width as i32,
+                                copy.size.height as i32,
+                                copy.size.depth as i32,
+                                format_desc.external,
+                                format_desc.data_type,
+                                c.unchecked_ref(),
+                            );
+                        },
                     }
                 } else {
                     let dst_target = get_2d_target(dst_target, copy.dst_base.array_layer);
@@ -627,7 +687,6 @@ impl super::Queue {
                                 v,
                             )
                         },
-                        #[cfg(web_sys_unstable_apis)]
                         wgt::ExternalImageSource::VideoFrame(ref v) => unsafe {
                             gl.tex_sub_image_2d_with_video_frame_and_width_and_height(
                                 dst_target,
@@ -667,7 +726,23 @@ impl super::Queue {
                                 c,
                             )
                         },
-                        wgt::ExternalImageSource::OffscreenCanvas(_) => unreachable!(),
+                        wgt::ExternalImageSource::OffscreenCanvas(ref c) => unsafe {
+                            // Same `TexImageSource` pass-through as the 3D path above:
+                            // web-sys 0.3.x has no `OffscreenCanvas` overload, so the
+                            // handle rides the `HtmlCanvasElement` binding unchanged.
+                            use wasm_bindgen::JsCast as _;
+                            gl.tex_sub_image_2d_with_html_canvas_and_width_and_height(
+                                dst_target,
+                                copy.dst_base.mip_level as i32,
+                                copy.dst_base.origin.x as i32,
+                                copy.dst_base.origin.y as i32,
+                                copy.size.width as i32,
+                                copy.size.height as i32,
+                                format_desc.external,
+                                format_desc.data_type,
+                                c.unchecked_ref(),
+                            )
+                        },
                     }
                 }
 
@@ -687,59 +762,63 @@ impl super::Queue {
                 dst_target,
                 ref copy,
             } => {
-                //TODO: handle 3D copies
                 unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.copy_fbo)) };
-                if is_layered_target(src_target) {
-                    //TODO: handle GLES without framebuffer_texture_3d
-                    unsafe {
-                        gl.framebuffer_texture_layer(
-                            glow::READ_FRAMEBUFFER,
-                            glow::COLOR_ATTACHMENT0,
-                            Some(src),
-                            copy.src_base.mip_level as i32,
-                            copy.src_base.array_layer as i32,
-                        )
-                    };
-                } else {
-                    unsafe {
-                        gl.framebuffer_texture_2d(
-                            glow::READ_FRAMEBUFFER,
-                            glow::COLOR_ATTACHMENT0,
-                            src_target,
-                            Some(src),
-                            copy.src_base.mip_level as i32,
-                        )
-                    };
-                }
-
                 unsafe { gl.bind_texture(dst_target, Some(dst)) };
-                if is_layered_target(dst_target) {
-                    unsafe {
-                        gl.copy_tex_sub_image_3d(
-                            dst_target,
-                            copy.dst_base.mip_level as i32,
-                            copy.dst_base.origin.x as i32,
-                            copy.dst_base.origin.y as i32,
-                            get_z_offset(dst_target, &copy.dst_base) as i32,
-                            copy.src_base.origin.x as i32,
-                            copy.src_base.origin.y as i32,
-                            copy.size.width as i32,
-                            copy.size.height as i32,
-                        )
-                    };
-                } else {
-                    unsafe {
-                        gl.copy_tex_sub_image_2d(
-                            get_2d_target(dst_target, copy.dst_base.array_layer),
-                            copy.dst_base.mip_level as i32,
-                            copy.dst_base.origin.x as i32,
-                            copy.dst_base.origin.y as i32,
-                            copy.src_base.origin.x as i32,
-                            copy.src_base.origin.y as i32,
-                            copy.size.width as i32,
-                            copy.size.height as i32,
-                        )
-                    };
+
+                // The read framebuffer holds a single 2D slice at a time, so a copy of
+                // depth > 1 is issued one slice per iteration.
+                for z in 0..copy.size.depth {
+                    if is_layered_target(src_target) {
+                        //TODO: handle GLES without framebuffer_texture_3d
+                        unsafe {
+                            gl.framebuffer_texture_layer(
+                                glow::READ_FRAMEBUFFER,
+                                glow::COLOR_ATTACHMENT0,
+                                Some(src),
+                                copy.src_base.mip_level as i32,
+                                (get_z_offset(src_target, &copy.src_base) + z) as i32,
+                            )
+                        };
+                    } else {
+                        unsafe {
+                            gl.framebuffer_texture_2d(
+                                glow::READ_FRAMEBUFFER,
+                                glow::COLOR_ATTACHMENT0,
+                                get_2d_target(src_target, copy.src_base.array_layer + z),
+                                Some(src),
+                                copy.src_base.mip_level as i32,
+                            )
+                        };
+                    }
+
+                    if is_layered_target(dst_target) {
+                        unsafe {
+                            gl.copy_tex_sub_image_3d(
+                                dst_target,
+                                copy.dst_base.mip_level as i32,
+                                copy.dst_base.origin.x as i32,
+                                copy.dst_base.origin.y as i32,
+                                (get_z_offset(dst_target, &copy.dst_base) + z) as i32,
+                                copy.src_base.origin.x as i32,
+                                copy.src_base.origin.y as i32,
+                                copy.size.width as i32,
+                                copy.size.height as i32,
+                            )
+                        };
+                    } else {
+                        unsafe {
+                            gl.copy_tex_sub_image_2d(
+                                get_2d_target(dst_target, copy.dst_base.array_layer + z),
+                                copy.dst_base.mip_level as i32,
+                                copy.dst_base.origin.x as i32,
+                                copy.dst_base.origin.y as i32,
+                                copy.src_base.origin.x as i32,
+                                copy.src_base.origin.y as i32,
+                                copy.size.width as i32,
+                                copy.size.height as i32,
+                            )
+                        };
+                    }
                 }
             }
             C::CopyBufferToTexture {
@@ -767,7 +846,7 @@ impl super::Queue {
                 unsafe { gl.pixel_store_i32(glow::UNPACK_IMAGE_HEIGHT, column_texels as i32) };
                 let mut unbind_unpack_buffer = false;
                 if !dst_format.is_compressed() {
-                    let buffer_data;
+                    let map_state;
                     let unpack_data = match src.raw {
                         Some(buffer) => {
                             unsafe { gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(buffer)) };
@@ -775,9 +854,9 @@ impl super::Queue {
                             glow::PixelUnpackData::BufferOffset(copy.buffer_layout.offset as u32)
                         }
                         None => {
-                            buffer_data = lock(src.data.as_ref().unwrap());
-                            let src_data =
-                                &buffer_data.as_slice()[copy.buffer_layout.offset as usize..];
+                            map_state = src.map_state.lock();
+                            let src_data = &map_state.data.as_ref().unwrap().as_slice()
+                                [copy.buffer_layout.offset as usize..];
                             glow::PixelUnpackData::Slice(Some(src_data))
                         }
                     };
@@ -829,7 +908,7 @@ impl super::Queue {
                         (bytes_per_image * (copy.size.depth - 1)) + minimum_bytes_per_image;
                     let offset = copy.buffer_layout.offset as u32;
 
-                    let buffer_data;
+                    let map_state;
                     let unpack_data = match src.raw {
                         Some(buffer) => {
                             unsafe { gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(buffer)) };
@@ -839,8 +918,8 @@ impl super::Queue {
                             )
                         }
                         None => {
-                            buffer_data = lock(src.data.as_ref().unwrap());
-                            let src_data = &buffer_data.as_slice()
+                            map_state = src.map_state.lock();
+                            let src_data = &map_state.data.as_ref().unwrap().as_slice()
                                 [(offset as usize)..(offset + bytes_in_upload) as usize];
                             glow::CompressedPixelUnpackData::Slice(src_data)
                         }
@@ -912,7 +991,7 @@ impl super::Queue {
                 unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.copy_fbo)) };
 
                 let read_pixels = |offset| {
-                    let mut buffer_data;
+                    let mut map_state;
                     let unpack_data = match dst.raw {
                         Some(buffer) => {
                             unsafe { gl.pixel_store_i32(glow::PACK_ROW_LENGTH, row_texels as i32) };
@@ -920,8 +999,9 @@ impl super::Queue {
                             glow::PixelPackData::BufferOffset(offset as u32)
                         }
                         None => {
-                            buffer_data = lock(dst.data.as_ref().unwrap());
-                            let dst_data = &mut buffer_data.as_mut_slice()[offset as usize..];
+                            map_state = dst.map_state.lock();
+                            let dst_data = &mut map_state.data.as_mut().unwrap().as_mut_slice()
+                                [offset as usize..];
                             glow::PixelPackData::Slice(Some(dst_data))
                         }
                     };
@@ -1086,7 +1166,8 @@ impl super::Queue {
                             };
                         }
                         None => {
-                            let data = &mut lock(dst.data.as_ref().unwrap());
+                            let mut map_state = dst.map_state.lock();
+                            let data = map_state.data.as_mut().unwrap();
                             let len = query_data.len().min(data.len());
                             data[..len].copy_from_slice(&query_data[..len]);
                         }
@@ -1098,7 +1179,15 @@ impl super::Queue {
                     unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
                 } else {
                     unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.draw_fbo)) };
+                    // Android Emulator's GL client tracks texture and renderbuffer attachments
+                    // separately, so detach both types before reusing the framebuffer.
                     unsafe {
+                        gl.framebuffer_renderbuffer(
+                            glow::DRAW_FRAMEBUFFER,
+                            glow::DEPTH_STENCIL_ATTACHMENT,
+                            glow::RENDERBUFFER,
+                            None,
+                        );
                         gl.framebuffer_texture_2d(
                             glow::DRAW_FRAMEBUFFER,
                             glow::DEPTH_STENCIL_ATTACHMENT,
@@ -1110,6 +1199,12 @@ impl super::Queue {
                     for i in 0..self.shared.limits.max_color_attachments {
                         let target = glow::COLOR_ATTACHMENT0 + i;
                         unsafe {
+                            gl.framebuffer_renderbuffer(
+                                glow::DRAW_FRAMEBUFFER,
+                                target,
+                                glow::RENDERBUFFER,
+                                None,
+                            );
                             gl.framebuffer_texture_2d(
                                 glow::DRAW_FRAMEBUFFER,
                                 target,
@@ -1162,6 +1257,9 @@ impl super::Queue {
                         1,
                     )
                 };
+                // The scissor test clips blits too; the pass's last scissor rect must not
+                // limit the resolve.
+                unsafe { gl.disable(glow::SCISSOR_TEST) };
                 unsafe {
                     gl.blit_framebuffer(
                         0,
@@ -1302,8 +1400,10 @@ impl super::Queue {
                 }
                 if usage.intersects(
                     wgt::TextureUses::COLOR_TARGET
-                        | wgt::TextureUses::DEPTH_STENCIL_READ
-                        | wgt::TextureUses::DEPTH_STENCIL_WRITE,
+                        | wgt::TextureUses::DEPTH_READ
+                        | wgt::TextureUses::DEPTH_WRITE
+                        | wgt::TextureUses::STENCIL_READ
+                        | wgt::TextureUses::STENCIL_WRITE,
                 ) {
                     flags |= glow::FRAMEBUFFER_BARRIER_BIT;
                 }
@@ -1672,32 +1772,32 @@ impl super::Queue {
                 }
 
                 let location = Some(&uniform.location);
-
+                use nt::glsl::{GlslScalar, GlslUniformType, GlslVectorSize};
                 match uniform.ty {
                     //
                     // --- Float 1-4 Component ---
                     //
-                    naga::TypeInner::Scalar(naga::Scalar::F32) => {
+                    GlslUniformType::Scalar(GlslScalar::F32) => {
                         let data = get_data::<f32, 1>(data_bytes, offset)[0];
                         unsafe { gl.uniform_1_f32(location, data) };
                     }
-                    naga::TypeInner::Vector {
-                        size: naga::VectorSize::Bi,
-                        scalar: naga::Scalar::F32,
+                    GlslUniformType::Vector {
+                        size: GlslVectorSize::Bi,
+                        scalar: GlslScalar::F32,
                     } => {
                         let data = &get_data::<f32, 2>(data_bytes, offset);
                         unsafe { gl.uniform_2_f32_slice(location, data) };
                     }
-                    naga::TypeInner::Vector {
-                        size: naga::VectorSize::Tri,
-                        scalar: naga::Scalar::F32,
+                    GlslUniformType::Vector {
+                        size: GlslVectorSize::Tri,
+                        scalar: GlslScalar::F32,
                     } => {
                         let data = &get_data::<f32, 3>(data_bytes, offset);
                         unsafe { gl.uniform_3_f32_slice(location, data) };
                     }
-                    naga::TypeInner::Vector {
-                        size: naga::VectorSize::Quad,
-                        scalar: naga::Scalar::F32,
+                    GlslUniformType::Vector {
+                        size: GlslVectorSize::Quad,
+                        scalar: GlslScalar::F32,
                     } => {
                         let data = &get_data::<f32, 4>(data_bytes, offset);
                         unsafe { gl.uniform_4_f32_slice(location, data) };
@@ -1706,27 +1806,27 @@ impl super::Queue {
                     //
                     // --- Int 1-4 Component ---
                     //
-                    naga::TypeInner::Scalar(naga::Scalar::I32) => {
+                    GlslUniformType::Scalar(GlslScalar::I32) => {
                         let data = get_data::<i32, 1>(data_bytes, offset)[0];
                         unsafe { gl.uniform_1_i32(location, data) };
                     }
-                    naga::TypeInner::Vector {
-                        size: naga::VectorSize::Bi,
-                        scalar: naga::Scalar::I32,
+                    GlslUniformType::Vector {
+                        size: GlslVectorSize::Bi,
+                        scalar: GlslScalar::I32,
                     } => {
                         let data = &get_data::<i32, 2>(data_bytes, offset);
                         unsafe { gl.uniform_2_i32_slice(location, data) };
                     }
-                    naga::TypeInner::Vector {
-                        size: naga::VectorSize::Tri,
-                        scalar: naga::Scalar::I32,
+                    GlslUniformType::Vector {
+                        size: GlslVectorSize::Tri,
+                        scalar: GlslScalar::I32,
                     } => {
                         let data = &get_data::<i32, 3>(data_bytes, offset);
                         unsafe { gl.uniform_3_i32_slice(location, data) };
                     }
-                    naga::TypeInner::Vector {
-                        size: naga::VectorSize::Quad,
-                        scalar: naga::Scalar::I32,
+                    GlslUniformType::Vector {
+                        size: GlslVectorSize::Quad,
+                        scalar: GlslScalar::I32,
                     } => {
                         let data = &get_data::<i32, 4>(data_bytes, offset);
                         unsafe { gl.uniform_4_i32_slice(location, data) };
@@ -1735,27 +1835,27 @@ impl super::Queue {
                     //
                     // --- Uint 1-4 Component ---
                     //
-                    naga::TypeInner::Scalar(naga::Scalar::U32) => {
+                    GlslUniformType::Scalar(GlslScalar::U32) => {
                         let data = get_data::<u32, 1>(data_bytes, offset)[0];
                         unsafe { gl.uniform_1_u32(location, data) };
                     }
-                    naga::TypeInner::Vector {
-                        size: naga::VectorSize::Bi,
-                        scalar: naga::Scalar::U32,
+                    GlslUniformType::Vector {
+                        size: GlslVectorSize::Bi,
+                        scalar: GlslScalar::U32,
                     } => {
                         let data = &get_data::<u32, 2>(data_bytes, offset);
                         unsafe { gl.uniform_2_u32_slice(location, data) };
                     }
-                    naga::TypeInner::Vector {
-                        size: naga::VectorSize::Tri,
-                        scalar: naga::Scalar::U32,
+                    GlslUniformType::Vector {
+                        size: GlslVectorSize::Tri,
+                        scalar: GlslScalar::U32,
                     } => {
                         let data = &get_data::<u32, 3>(data_bytes, offset);
                         unsafe { gl.uniform_3_u32_slice(location, data) };
                     }
-                    naga::TypeInner::Vector {
-                        size: naga::VectorSize::Quad,
-                        scalar: naga::Scalar::U32,
+                    GlslUniformType::Vector {
+                        size: GlslVectorSize::Quad,
+                        scalar: GlslScalar::U32,
                     } => {
                         let data = &get_data::<u32, 4>(data_bytes, offset);
                         unsafe { gl.uniform_4_u32_slice(location, data) };
@@ -1764,18 +1864,18 @@ impl super::Queue {
                     //
                     // --- Matrix 2xR ---
                     //
-                    naga::TypeInner::Matrix {
-                        columns: naga::VectorSize::Bi,
-                        rows: naga::VectorSize::Bi,
-                        scalar: naga::Scalar::F32,
+                    GlslUniformType::Matrix {
+                        columns: GlslVectorSize::Bi,
+                        rows: GlslVectorSize::Bi,
+                        scalar: GlslScalar::F32,
                     } => {
                         let data = &get_data::<f32, 4>(data_bytes, offset);
                         unsafe { gl.uniform_matrix_2_f32_slice(location, false, data) };
                     }
-                    naga::TypeInner::Matrix {
-                        columns: naga::VectorSize::Bi,
-                        rows: naga::VectorSize::Tri,
-                        scalar: naga::Scalar::F32,
+                    GlslUniformType::Matrix {
+                        columns: GlslVectorSize::Bi,
+                        rows: GlslVectorSize::Tri,
+                        scalar: GlslScalar::F32,
                     } => {
                         // repack 2 vec3s into 6 values.
                         let unpacked_data = &get_data::<f32, 8>(data_bytes, offset);
@@ -1786,10 +1886,10 @@ impl super::Queue {
                         ];
                         unsafe { gl.uniform_matrix_2x3_f32_slice(location, false, &packed_data) };
                     }
-                    naga::TypeInner::Matrix {
-                        columns: naga::VectorSize::Bi,
-                        rows: naga::VectorSize::Quad,
-                        scalar: naga::Scalar::F32,
+                    GlslUniformType::Matrix {
+                        columns: GlslVectorSize::Bi,
+                        rows: GlslVectorSize::Quad,
+                        scalar: GlslScalar::F32,
                     } => {
                         let data = &get_data::<f32, 8>(data_bytes, offset);
                         unsafe { gl.uniform_matrix_2x4_f32_slice(location, false, data) };
@@ -1798,18 +1898,18 @@ impl super::Queue {
                     //
                     // --- Matrix 3xR ---
                     //
-                    naga::TypeInner::Matrix {
-                        columns: naga::VectorSize::Tri,
-                        rows: naga::VectorSize::Bi,
-                        scalar: naga::Scalar::F32,
+                    GlslUniformType::Matrix {
+                        columns: GlslVectorSize::Tri,
+                        rows: GlslVectorSize::Bi,
+                        scalar: GlslScalar::F32,
                     } => {
                         let data = &get_data::<f32, 6>(data_bytes, offset);
                         unsafe { gl.uniform_matrix_3x2_f32_slice(location, false, data) };
                     }
-                    naga::TypeInner::Matrix {
-                        columns: naga::VectorSize::Tri,
-                        rows: naga::VectorSize::Tri,
-                        scalar: naga::Scalar::F32,
+                    GlslUniformType::Matrix {
+                        columns: GlslVectorSize::Tri,
+                        rows: GlslVectorSize::Tri,
+                        scalar: GlslScalar::F32,
                     } => {
                         // repack 3 vec3s into 9 values.
                         let unpacked_data = &get_data::<f32, 12>(data_bytes, offset);
@@ -1821,10 +1921,10 @@ impl super::Queue {
                         ];
                         unsafe { gl.uniform_matrix_3_f32_slice(location, false, &packed_data) };
                     }
-                    naga::TypeInner::Matrix {
-                        columns: naga::VectorSize::Tri,
-                        rows: naga::VectorSize::Quad,
-                        scalar: naga::Scalar::F32,
+                    GlslUniformType::Matrix {
+                        columns: GlslVectorSize::Tri,
+                        rows: GlslVectorSize::Quad,
+                        scalar: GlslScalar::F32,
                     } => {
                         let data = &get_data::<f32, 12>(data_bytes, offset);
                         unsafe { gl.uniform_matrix_3x4_f32_slice(location, false, data) };
@@ -1833,18 +1933,18 @@ impl super::Queue {
                     //
                     // --- Matrix 4xR ---
                     //
-                    naga::TypeInner::Matrix {
-                        columns: naga::VectorSize::Quad,
-                        rows: naga::VectorSize::Bi,
-                        scalar: naga::Scalar::F32,
+                    GlslUniformType::Matrix {
+                        columns: GlslVectorSize::Quad,
+                        rows: GlslVectorSize::Bi,
+                        scalar: GlslScalar::F32,
                     } => {
                         let data = &get_data::<f32, 8>(data_bytes, offset);
                         unsafe { gl.uniform_matrix_4x2_f32_slice(location, false, data) };
                     }
-                    naga::TypeInner::Matrix {
-                        columns: naga::VectorSize::Quad,
-                        rows: naga::VectorSize::Tri,
-                        scalar: naga::Scalar::F32,
+                    GlslUniformType::Matrix {
+                        columns: GlslVectorSize::Quad,
+                        rows: GlslVectorSize::Tri,
+                        scalar: GlslScalar::F32,
                     } => {
                         // repack 4 vec3s into 12 values.
                         let unpacked_data = &get_data::<f32, 16>(data_bytes, offset);
@@ -1857,10 +1957,10 @@ impl super::Queue {
                         ];
                         unsafe { gl.uniform_matrix_4x3_f32_slice(location, false, &packed_data) };
                     }
-                    naga::TypeInner::Matrix {
-                        columns: naga::VectorSize::Quad,
-                        rows: naga::VectorSize::Quad,
-                        scalar: naga::Scalar::F32,
+                    GlslUniformType::Matrix {
+                        columns: GlslVectorSize::Quad,
+                        rows: GlslVectorSize::Quad,
+                        scalar: GlslScalar::F32,
                     } => {
                         let data = &get_data::<f32, 16>(data_bytes, offset);
                         unsafe { gl.uniform_matrix_4_f32_slice(location, false, data) };
@@ -1893,7 +1993,7 @@ impl crate::Queue for super::Queue {
         &self,
         command_buffers: &[&super::CommandBuffer],
         _surface_textures: &[&super::Texture],
-        (signal_fence, signal_value): (&mut super::Fence, crate::FenceValue),
+        (signal_fence, signal_value): (&super::Fence, crate::FenceValue),
     ) -> Result<(), crate::DeviceError> {
         let shared = Arc::clone(&self.shared);
         let gl = &shared.context.lock();
@@ -1902,7 +2002,13 @@ impl crate::Queue for super::Queue {
             // Always reset the state between command_buffers to reflect this assumption. Do
             // this at the beginning of the loop in case something outside of wgpu modified
             // this state prior to commit.
-            unsafe { self.reset_state(gl) };
+            //
+            // An empty command buffer executes no commands, so it neither depends on nor
+            // changes any GL state; the next non-empty command buffer still resets the
+            // state before running its own commands.
+            if !cmd_buf.commands.is_empty() {
+                unsafe { self.reset_state(gl) };
+            }
             if let Some(ref label) = cmd_buf.label {
                 if self
                     .shared
@@ -1948,12 +2054,19 @@ impl crate::Queue for super::Queue {
         &self,
         surface: &super::Surface,
         texture: super::Texture,
+        damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), crate::SurfaceError> {
-        unsafe { surface.present(texture, &self.shared.context) }
+        unsafe { surface.present(texture, &self.shared.context, damage_rects) }
     }
 
     unsafe fn get_timestamp_period(&self) -> f32 {
         1.0
+    }
+
+    unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {
+        let gl = &self.shared.context.lock();
+        unsafe { gl.finish() };
+        Ok(())
     }
 }
 

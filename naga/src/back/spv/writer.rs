@@ -94,7 +94,9 @@ impl Writer {
             zero_initialize_workgroup_memory: options.zero_initialize_workgroup_memory,
             force_loop_bounding: options.force_loop_bounding,
             ray_query_initialization_tracking: options.ray_query_initialization_tracking,
+            trace_ray_argument_validation: options.trace_ray_argument_validation,
             use_storage_input_output_16: options.use_storage_input_output_16,
+            emit_int_div_checks: options.emit_int_div_checks,
             void_type,
             tuple_of_u32s_ty_id: None,
             lookup_type: crate::FastHashMap::default(),
@@ -111,6 +113,9 @@ impl Writer {
             gl450_ext_inst_id,
             temp_list: Vec::new(),
             ray_query_functions: crate::FastHashMap::default(),
+            ray_tracing_functions: crate::FastHashMap::default(),
+            has_ray_tracing_pipeline: false,
+            hit_object_attribute_var: None,
             io_f16_polyfills: super::f16_polyfill::F16IoPolyfill::new(
                 options.use_storage_input_output_16,
             ),
@@ -171,12 +176,14 @@ impl Writer {
             zero_initialize_workgroup_memory: self.zero_initialize_workgroup_memory,
             force_loop_bounding: self.force_loop_bounding,
             ray_query_initialization_tracking: self.ray_query_initialization_tracking,
+            trace_ray_argument_validation: self.trace_ray_argument_validation,
             use_storage_input_output_16: self.use_storage_input_output_16,
             capabilities_available: take(&mut self.capabilities_available),
             fake_missing_bindings: self.fake_missing_bindings,
             binding_map: take(&mut self.binding_map),
             task_dispatch_limits: self.task_dispatch_limits,
             mesh_shader_primitive_indices_clamp: self.mesh_shader_primitive_indices_clamp,
+            emit_int_div_checks: self.emit_int_div_checks,
 
             // Initialized afresh:
             id_gen,
@@ -203,6 +210,9 @@ impl Writer {
             saved_cached: take(&mut self.saved_cached).reclaim(),
             temp_list: take(&mut self.temp_list).reclaim(),
             ray_query_functions: take(&mut self.ray_query_functions).reclaim(),
+            ray_tracing_functions: take(&mut self.ray_tracing_functions).reclaim(),
+            has_ray_tracing_pipeline: false,
+            hit_object_attribute_var: None,
             io_f16_polyfills: take(&mut self.io_f16_polyfills).reclaim(),
             debug_printf: None,
         };
@@ -357,6 +367,55 @@ impl Writer {
         self.get_pointer_type_id(rq_id, spirv::StorageClass::Function)
     }
 
+    pub(super) fn get_hit_object_pointer_id(&mut self) -> Word {
+        let ho_id = self.get_type_id(LookupType::Local(LocalType::HitObject));
+        self.get_pointer_type_id(ho_id, spirv::StorageClass::Function)
+    }
+
+    /// Request everything needed to use `SPV_EXT_shader_invocation_reorder`.
+    pub(super) fn require_hit_objects(&mut self) -> Result<(), Error> {
+        self.require_any(
+            "hit objects",
+            &[spirv::Capability::ShaderInvocationReorderEXT],
+        )?;
+        self.use_extension("SPV_EXT_shader_invocation_reorder");
+        Ok(())
+    }
+
+    /// Return the id of the module-scope `HitObjectAttributeEXT` variable used
+    /// to read triangle barycentrics out of a hit object, creating it if needed.
+    pub(super) fn get_hit_object_attribute_var(&mut self) -> Word {
+        if let Some(id) = self.hit_object_attribute_var {
+            return id;
+        }
+
+        let barycentrics_type_id = self.get_numeric_type_id(NumericType::Vector {
+            size: crate::VectorSize::Bi,
+            scalar: crate::Scalar::F32,
+        });
+        let pointer_type_id = self.get_pointer_type_id(
+            barycentrics_type_id,
+            spirv::StorageClass::HitObjectAttributeEXT,
+        );
+
+        let id = self.id_gen.next();
+        Instruction::variable(
+            pointer_type_id,
+            id,
+            spirv::StorageClass::HitObjectAttributeEXT,
+            None,
+        )
+        .to_words(&mut self.logical_layout.declarations);
+
+        if self.flags.contains(WriterFlags::DEBUG) {
+            self.debugs
+                .push(Instruction::name(id, "naga_hit_object_attributes"));
+        }
+
+        self.hit_object_attribute_var = Some(id);
+        id
+    }
+
     /// Return a SPIR-V type for a pointer to `resolution`.
     ///
     /// The given `resolution` must be one that we can represent
@@ -505,6 +564,7 @@ impl Writer {
             crate::TypeInner::Sampler { comparison: _ } => LocalType::Sampler,
             crate::TypeInner::AccelerationStructure { .. } => LocalType::AccelerationStructure,
             crate::TypeInner::RayQuery { .. } => LocalType::RayQuery,
+            crate::TypeInner::HitObject => LocalType::HitObject,
             crate::TypeInner::Array { .. }
             | crate::TypeInner::Struct { .. }
             | crate::TypeInner::BindingArray { .. } => return None,
@@ -516,7 +576,7 @@ impl Writer {
     ///
     /// If the specified resource is not present in the binding map this will
     /// return an error, unless [`Writer::fake_missing_bindings`] is set.
-    fn resolve_resource_binding(
+    pub(super) fn resolve_resource_binding(
         &self,
         res_binding: &crate::ResourceBinding,
     ) -> Result<BindingInfo, Error> {
@@ -526,6 +586,7 @@ impl Writer {
                 descriptor_set: res_binding.group,
                 binding: res_binding.binding,
                 binding_array_size: None,
+                external_texture: false,
             }),
             None => Err(Error::MissingBinding(*res_binding)),
         }
@@ -552,10 +613,22 @@ impl Writer {
                             // is negative one, or when the divisor is zero. These wrapped
                             // functions override the divisor to one in these cases,
                             // matching the WGSL spec.
+                            //
+                            // Signed `%` is additionally always wrapped (even without
+                            // `emit_int_div_checks`) so it can be lowered to
+                            // `a - b * (a / b)`: `OpSRem` produces a poison result for
+                            // negative operands in the Vulkan SPIR-V environment unless
+                            // `VK_KHR_maintenance8` is enabled. See
+                            // <https://github.com/gfx-rs/wgpu/issues/8191>.
                             (
                                 crate::BinaryOperator::Divide | crate::BinaryOperator::Modulo,
                                 crate::ScalarKind::Sint | crate::ScalarKind::Uint,
-                            ) => {
+                            ) if self.emit_int_div_checks
+                                || matches!(
+                                    (op, expr_ty.scalar().kind),
+                                    (crate::BinaryOperator::Modulo, crate::ScalarKind::Sint)
+                                ) =>
+                            {
                                 self.write_wrapped_binary_op(
                                     op,
                                     expr_ty,
@@ -731,6 +804,10 @@ impl Writer {
         let divisor_selector_id = match scalar.kind {
             crate::ScalarKind::Sint => {
                 let (const_min_id, const_neg_one_id) = match scalar.width {
+                    2 => Ok((
+                        self.get_constant_scalar(crate::Literal::I16(i16::MIN)),
+                        self.get_constant_scalar(crate::Literal::I16(-1i16)),
+                    )),
                     4 => Ok((
                         self.get_constant_scalar(crate::Literal::I32(i32::MIN)),
                         self.get_constant_scalar(crate::Literal::I32(-1i32)),
@@ -792,21 +869,57 @@ impl Writer {
             composite_one_id,
             rhs_id,
         ));
-        let op = match (op, scalar.kind) {
-            (crate::BinaryOperator::Divide, crate::ScalarKind::Sint) => spirv::Op::SDiv,
-            (crate::BinaryOperator::Divide, crate::ScalarKind::Uint) => spirv::Op::UDiv,
-            (crate::BinaryOperator::Modulo, crate::ScalarKind::Sint) => spirv::Op::SRem,
-            (crate::BinaryOperator::Modulo, crate::ScalarKind::Uint) => spirv::Op::UMod,
-            _ => unreachable!(),
+        let return_id = if matches!(op, crate::BinaryOperator::Modulo)
+            && matches!(scalar.kind, crate::ScalarKind::Sint)
+        {
+            // `OpSRem` produces a poison result for negative operands in the Vulkan
+            // environment without the `maintenance8` feature. `OpSDiv` is not poisoned, so
+            // reconstruct the remainder as `a - b * (a / b)`, which is well-defined for
+            // negative operands. `divisor_id` is the zero/overflow-guarded divisor selected
+            // above, so the degenerate cases still match `OpSRem`'s guarded result (0).
+            let quotient_id = self.id_gen.next();
+            block.body.push(Instruction::binary(
+                spirv::Op::SDiv,
+                return_type_id,
+                quotient_id,
+                lhs_id,
+                divisor_id,
+            ));
+            let product_id = self.id_gen.next();
+            block.body.push(Instruction::binary(
+                spirv::Op::IMul,
+                return_type_id,
+                product_id,
+                quotient_id,
+                divisor_id,
+            ));
+            let remainder_id = self.id_gen.next();
+            block.body.push(Instruction::binary(
+                spirv::Op::ISub,
+                return_type_id,
+                remainder_id,
+                lhs_id,
+                product_id,
+            ));
+            remainder_id
+        } else {
+            let spv_op = match (op, scalar.kind) {
+                (crate::BinaryOperator::Divide, crate::ScalarKind::Sint) => spirv::Op::SDiv,
+                (crate::BinaryOperator::Divide, crate::ScalarKind::Uint) => spirv::Op::UDiv,
+                (crate::BinaryOperator::Modulo, crate::ScalarKind::Sint) => spirv::Op::SRem,
+                (crate::BinaryOperator::Modulo, crate::ScalarKind::Uint) => spirv::Op::UMod,
+                _ => unreachable!(),
+            };
+            let return_id = self.id_gen.next();
+            block.body.push(Instruction::binary(
+                spv_op,
+                return_type_id,
+                return_id,
+                lhs_id,
+                divisor_id,
+            ));
+            return_id
         };
-        let return_id = self.id_gen.next();
-        block.body.push(Instruction::binary(
-            op,
-            return_type_id,
-            return_id,
-            lhs_id,
-            divisor_id,
-        ));
 
         function.consume(block, Instruction::return_value(return_id));
         function.to_words(&mut self.logical_layout.function_definitions);
@@ -822,6 +935,9 @@ impl Writer {
         ir_module: &crate::Module,
         r#type: Handle<crate::Type>,
     ) -> Result<(), Error> {
+        if !self.std140_compat_uniform_types.contains_key(&r#type) {
+            return Ok(());
+        }
         // Check if we've already emitted this function.
         let wrapped = WrappedFunction::ConvertFromStd140CompatType { r#type };
         let function_id = match self.wrapped_functions.entry(wrapped) {
@@ -897,9 +1013,7 @@ impl Writer {
                 self.write_wrapped_convert_from_std140_compat_type(ir_module, base)?;
 
                 let element_type_id = self.get_handle_type_id(base);
-                let std140_element_type_id = self.std140_compat_uniform_types[&base].type_id;
-                let element_conversion_function_id = self.wrapped_functions
-                    [&WrappedFunction::ConvertFromStd140CompatType { r#type: base }];
+                let std140_info = self.std140_compat_uniform_types.get(&base);
                 let mut element_ids = Vec::new();
                 let size = match size.resolve(ir_module.to_ctx())? {
                     crate::proc::IndexableLength::Known(size) => size,
@@ -911,20 +1025,31 @@ impl Writer {
                 };
                 for i in 0..size {
                     let std140_element_id = self.id_gen.next();
+                    let std140_element_type_id =
+                        std140_info.map_or(element_type_id, |info| info.type_id);
                     block.body.push(Instruction::composite_extract(
                         std140_element_type_id,
                         std140_element_id,
                         param_id,
                         &[i],
                     ));
-                    let element_id = self.id_gen.next();
-                    block.body.push(Instruction::function_call(
-                        element_type_id,
-                        element_id,
-                        element_conversion_function_id,
-                        &[std140_element_id],
-                    ));
-                    element_ids.push(element_id);
+
+                    // Only call the conversion function if a compatibility mapping actually exists.
+                    let final_element_id = if std140_info.is_some() {
+                        let conversion_fn_id = self.wrapped_functions
+                            [&WrappedFunction::ConvertFromStd140CompatType { r#type: base }];
+                        let id = self.id_gen.next();
+                        block.body.push(Instruction::function_call(
+                            element_type_id,
+                            id,
+                            conversion_fn_id,
+                            &[std140_element_id],
+                        ));
+                        id
+                    } else {
+                        std140_element_type_id
+                    };
+                    element_ids.push(final_element_id);
                 }
                 let result_id = self.id_gen.next();
                 block.body.push(Instruction::composite_construct(
@@ -1000,7 +1125,6 @@ impl Writer {
                                     next_index += 1;
                                 }
                                 None => {
-                                    let member_id = self.id_gen.next();
                                     block.body.push(Instruction::composite_extract(
                                         member_type_id,
                                         member_id,
@@ -1420,6 +1544,29 @@ impl Writer {
                     .varying_ids
                     .push(self.global_variables[task_payload].var_id);
             }
+            // The mesh output copy and the workgroup memory polyfill both read
+            // `LocalInvocationIndex`, which an entry point may only declare once.
+            if iface.mesh_info.is_some() && local_invocation_index_var_id.is_none() {
+                let u32_type_id = self.get_u32_type_id();
+                let pointer_type_id =
+                    self.get_pointer_type_id(u32_type_id, spirv::StorageClass::Input);
+                let var_id = self.id_gen.next();
+                Instruction::variable(pointer_type_id, var_id, spirv::StorageClass::Input, None)
+                    .to_words(&mut self.logical_layout.declarations);
+                self.decorate(
+                    var_id,
+                    spirv::Decoration::BuiltIn,
+                    &[spirv::BuiltIn::LocalInvocationIndex as u32],
+                );
+                iface.varying_ids.push(var_id);
+
+                let id = self.id_gen.next();
+                prelude
+                    .body
+                    .push(Instruction::load(u32_type_id, id, var_id, None));
+                local_invocation_index_var_id = Some(var_id);
+                local_invocation_index_id = Some(id);
+            }
             self.write_entry_point_mesh_shader_info(
                 iface,
                 local_invocation_index_var_id,
@@ -1560,7 +1707,7 @@ impl Writer {
                 id,
                 spirv::StorageClass::Function,
                 init_word.or_else(|| match ir_module.types[variable.ty].inner {
-                    crate::TypeInner::RayQuery { .. } => None,
+                    crate::TypeInner::RayQuery { .. } | crate::TypeInner::HitObject => None,
                     _ => {
                         let type_id = context.get_handle_type_id(variable.ty);
                         Some(context.writer.write_constant_null(type_id))
@@ -1623,6 +1770,14 @@ impl Writer {
                         instruction: t_max_tracker_instruction,
                     },
                 );
+            }
+
+            if let crate::TypeInner::HitObject = ir_module.types[variable.ty].inner {
+                // SPIR-V gives a fresh hit object no defined state, so record it
+                // as empty. This lands in the first block right after the
+                // `OpVariable`s, so an untouched hit object reliably reports
+                // `hitObjectIsEmpty`.
+                prelude.body.push(Instruction::hit_object_record_empty(id));
             }
         }
 
@@ -1846,12 +2001,36 @@ impl Writer {
                 .to_words(&mut self.logical_layout.execution_modes);
                 spirv::ExecutionModel::MeshEXT
             }
-            crate::ShaderStage::RayGeneration
-            | crate::ShaderStage::AnyHit
-            | crate::ShaderStage::ClosestHit
-            | crate::ShaderStage::Miss => unreachable!(),
+            crate::ShaderStage::RayGeneration => {
+                self.require_any("ray tracing pipelines", &[spirv::Capability::RayTracingKHR])?;
+                spirv::ExecutionModel::RayGenerationKHR
+            }
+            crate::ShaderStage::AnyHit => {
+                self.require_any("ray tracing pipelines", &[spirv::Capability::RayTracingKHR])?;
+                spirv::ExecutionModel::AnyHitKHR
+            }
+            crate::ShaderStage::ClosestHit => {
+                self.require_any("ray tracing pipelines", &[spirv::Capability::RayTracingKHR])?;
+                spirv::ExecutionModel::ClosestHitKHR
+            }
+            crate::ShaderStage::Miss => {
+                self.require_any("ray tracing pipelines", &[spirv::Capability::RayTracingKHR])?;
+                spirv::ExecutionModel::MissKHR
+            }
         };
         //self.check(exec_model.required_capabilities())?;
+
+        // `HitObjectAttributeEXT` variables are only permitted in these stages.
+        if matches!(
+            exec_model,
+            spirv::ExecutionModel::RayGenerationKHR
+                | spirv::ExecutionModel::ClosestHitKHR
+                | spirv::ExecutionModel::MissKHR
+        ) {
+            if let Some(id) = self.hit_object_attribute_var {
+                interface_ids.push(id);
+            }
+        }
 
         Ok(Instruction::entry_point(
             exec_model,
@@ -1880,6 +2059,16 @@ impl Writer {
                 };
                 if let Some(cap) = cap {
                     self.capabilities_used.insert(cap);
+                }
+                if bits == 16 {
+                    self.capabilities_used
+                        .insert(spirv::Capability::StorageBuffer16BitAccess);
+                    self.capabilities_used
+                        .insert(spirv::Capability::UniformAndStorageBuffer16BitAccess);
+                    if self.use_storage_input_output_16 {
+                        self.capabilities_used
+                            .insert(spirv::Capability::StorageInputOutput16);
+                    }
                 }
                 Instruction::type_int(id, bits, signedness)
             }
@@ -1949,10 +2138,22 @@ impl Writer {
                 }
             }
             crate::TypeInner::AccelerationStructure { .. } => {
-                self.require_any("Acceleration Structure", &[spirv::Capability::RayQueryKHR])?;
+                self.require_any(
+                    "Acceleration Structure",
+                    // unless we use this conditional, the ray query snapshot
+                    // tests pick the wrong capability
+                    &[if self.has_ray_tracing_pipeline {
+                        spirv::Capability::RayTracingKHR
+                    } else {
+                        spirv::Capability::RayQueryKHR
+                    }],
+                )?;
             }
             crate::TypeInner::RayQuery { .. } => {
                 self.require_any("Ray Query", &[spirv::Capability::RayQueryKHR])?;
+            }
+            crate::TypeInner::HitObject => {
+                self.require_hit_objects()?;
             }
             crate::TypeInner::Atomic(crate::Scalar { width: 8, kind: _ }) => {
                 self.require_any("64 bit integer atomics", &[spirv::Capability::Int64Atomics])?;
@@ -1978,6 +2179,22 @@ impl Writer {
             }
             | crate::TypeInner::Scalar(crate::Scalar::F16) => {
                 self.require_any("16 bit floating-point", &[spirv::Capability::Float16])?;
+                self.use_extension("SPV_KHR_16bit_storage");
+            }
+            // 16 bit integer support requires Int16 capability
+            crate::TypeInner::Vector {
+                scalar:
+                    crate::Scalar {
+                        kind: crate::ScalarKind::Sint | crate::ScalarKind::Uint,
+                        width: 2,
+                    },
+                ..
+            }
+            | crate::TypeInner::Scalar(crate::Scalar {
+                kind: crate::ScalarKind::Sint | crate::ScalarKind::Uint,
+                width: 2,
+            }) => {
+                self.require_any("16 bit integer", &[spirv::Capability::Int16])?;
                 self.use_extension("SPV_KHR_16bit_storage");
             }
             // Cooperative types and ops
@@ -2065,6 +2282,7 @@ impl Writer {
             }
             LocalType::AccelerationStructure => Instruction::type_acceleration_structure(id),
             LocalType::RayQuery => Instruction::type_ray_query(id),
+            LocalType::HitObject => Instruction::type_hit_object(id),
         };
 
         instruction.to_words(&mut self.logical_layout.declarations);
@@ -2170,7 +2388,8 @@ impl Writer {
                 | crate::TypeInner::Image { .. }
                 | crate::TypeInner::Sampler { .. }
                 | crate::TypeInner::AccelerationStructure { .. }
-                | crate::TypeInner::RayQuery { .. } => unreachable!(),
+                | crate::TypeInner::RayQuery { .. }
+                | crate::TypeInner::HitObject => unreachable!(),
             };
 
             instruction.to_words(&mut self.logical_layout.declarations);
@@ -2313,10 +2532,10 @@ impl Writer {
                             rows: crate::VectorSize::Bi,
                             ..
                         } => needs_std140_type = true,
-                        // If an array member needs a std140 type, because it is an array
-                        // (of an array, etc) of `matCx2`s, then the struct also needs
+                        // If an array or struct member needs a std140 type, because it
+                        // (transitively) contains a `matCx2`, then the struct also needs
                         // a std140 type which uses the std140 type for this member.
-                        crate::TypeInner::Array { .. }
+                        crate::TypeInner::Array { .. } | crate::TypeInner::Struct { .. }
                             if self
                                 .write_std140_compat_type_declaration(module, member.ty)?
                                 .is_some() =>
@@ -2537,6 +2756,13 @@ impl Writer {
             crate::Literal::F16(value) => {
                 let low = value.to_bits();
                 Instruction::constant_16bit(type_id, id, low as u32)
+            }
+            crate::Literal::U16(value) => Instruction::constant_16bit(type_id, id, value as u32),
+            crate::Literal::I16(value) => {
+                // Sign-extend into the 32-bit word so that `spirv-as` can
+                // round-trip the disassembly (it expects signed values for
+                // signed types).
+                Instruction::constant_16bit(type_id, id, value as i32 as u32)
             }
             crate::Literal::U32(value) => Instruction::constant_32bit(type_id, id, value),
             crate::Literal::I32(value) => Instruction::constant_32bit(type_id, id, value as u32),
@@ -2838,7 +3064,8 @@ impl Writer {
     /// the interface, and adds appropriate decorations to indicate which
     /// builtin or location it represents, how it should be interpolated, and so
     /// on. The `class` argument gives the variable's SPIR-V storage class,
-    /// which should be either [`Input`] or [`Output`].
+    /// which should be either [`Input`] or [`Output`]. The one exception is
+    /// `hit_barycentrics`, which overrides `class` to `HitAttributeKHR`.
     ///
     /// [`Binding`]: crate::Binding
     /// [`Function`]: crate::Function
@@ -2854,6 +3081,25 @@ impl Writer {
         ty: Handle<crate::Type>,
         binding: &crate::Binding,
     ) -> Result<Word, Error> {
+        // Triangle barycentrics are supplied as a `HitAttributeKHR` variable, not as an `Input`
+        // builtin: when a hit group has no intersection shader, the hit attribute an any-hit or
+        // closest-hit shader reads is a two-component float vector holding the barycentric
+        // coordinates of the hit, and hit attributes carry no `BuiltIn` decoration.
+        //
+        // SPEC: https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html#interfaces-raypipeline
+        //
+        // Declaring it here, alongside the entry point's other varyings, works because ray tracing
+        // requires SPIR-V 1.4, where the `OpEntryPoint` interface lists global variables from every
+        // storage class rather than just `Input` and `Output`.
+        //
+        // SPEC: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpEntryPoint
+        let class = match *binding {
+            crate::Binding::BuiltIn(crate::BuiltIn::HitBarycentrics) => {
+                spirv::StorageClass::HitAttributeKHR
+            }
+            _ => class,
+        };
+
         let id = self.id_gen.next();
         let ty_inner = &ir_module.types[ty].inner;
         let needs_polyfill = self.needs_f16_polyfill(ty_inner);
@@ -3085,7 +3331,12 @@ impl Writer {
                         )?;
                         BuiltIn::CullDistance
                     }
-                    Bi::InstanceIndex => BuiltIn::InstanceIndex,
+                    Bi::InstanceIndex => match stage {
+                        crate::ShaderStage::AnyHit | crate::ShaderStage::ClosestHit => {
+                            BuiltIn::InstanceId
+                        }
+                        _ => BuiltIn::InstanceIndex,
+                    },
                     Bi::PointSize => BuiltIn::PointSize,
                     Bi::VertexIndex => BuiltIn::VertexIndex,
                     Bi::DrawIndex => {
@@ -3101,14 +3352,34 @@ impl Writer {
                     Bi::PointCoord => BuiltIn::PointCoord,
                     Bi::FrontFacing => BuiltIn::FrontFacing,
                     Bi::PrimitiveIndex => {
-                        // Geometry shader capability is required for primitive index
-                        self.require_any(
-                            "`primitive_index` built-in",
-                            &[spirv::Capability::Geometry],
-                        )?;
+                        // `PrimitiveId` is enabled by any of `Geometry`, `Tessellation`,
+                        // `RayTracingKHR` or `MeshShadingEXT`. `require_any` picks the first one the target
+                        // allows.
+                        //
+                        // SPEC: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#:~:text=PrimitiveId
+                        let enabled_by: &[spirv::Capability] = match stage {
+                            // The stage itself already requires `RayTracingKHR`.
+                            crate::ShaderStage::AnyHit | crate::ShaderStage::ClosestHit => &[],
+                            // The stage itself already requires `MeshShadingEXT`.
+                            crate::ShaderStage::Mesh => &[],
+                            // A fragment shader can be fed primitive IDs by a geometry,
+                            // tessellation or mesh pipeline.
+                            crate::ShaderStage::Fragment => &[
+                                spirv::Capability::Geometry,
+                                spirv::Capability::Tessellation,
+                                spirv::Capability::MeshShadingEXT,
+                            ],
+                            // `PrimitiveId` isn't permitted in these execution models.
+                            _ => return Err(Error::Validation(
+                                "`primitive_index` built-in is not allowed in this shader stage",
+                            )),
+                        };
+                        self.require_any("`primitive_index` built-in", enabled_by)?;
+
                         if stage == crate::ShaderStage::Mesh {
                             others.push(Decoration::PerPrimitiveEXT);
                         }
+
                         BuiltIn::PrimitiveId
                     }
                     Bi::Barycentric { perspective } => {
@@ -3187,19 +3458,22 @@ impl Writer {
                     Bi::VertexCount | Bi::Vertices | Bi::PrimitiveCount | Bi::Primitives => {
                         unreachable!()
                     }
-                    Bi::RayInvocationId
-                    | Bi::NumRayInvocations
-                    | Bi::InstanceCustomData
-                    | Bi::GeometryIndex
-                    | Bi::WorldRayOrigin
-                    | Bi::WorldRayDirection
-                    | Bi::ObjectRayOrigin
-                    | Bi::ObjectRayDirection
-                    | Bi::RayTmin
-                    | Bi::RayTCurrentMax
-                    | Bi::ObjectToWorld
-                    | Bi::WorldToObject
-                    | Bi::HitKind => unreachable!(),
+                    // ray tracing pipeline
+                    Bi::RayInvocationId => BuiltIn::LaunchIdKHR,
+                    Bi::NumRayInvocations => BuiltIn::LaunchSizeKHR,
+                    Bi::InstanceCustomData => BuiltIn::InstanceCustomIndexKHR,
+                    Bi::GeometryIndex => BuiltIn::RayGeometryIndexKHR,
+                    Bi::WorldRayOrigin => BuiltIn::WorldRayOriginKHR,
+                    Bi::WorldRayDirection => BuiltIn::WorldRayDirectionKHR,
+                    Bi::ObjectRayOrigin => BuiltIn::ObjectRayOriginKHR,
+                    Bi::ObjectRayDirection => BuiltIn::ObjectRayDirectionKHR,
+                    Bi::RayTmin => BuiltIn::RayTminKHR,
+                    Bi::RayTCurrentMax => BuiltIn::RayTmaxKHR,
+                    Bi::ObjectToWorld => BuiltIn::ObjectToWorldKHR,
+                    Bi::WorldToObject => BuiltIn::WorldToObjectKHR,
+                    Bi::HitKind => BuiltIn::HitKindKHR,
+                    // Read from the entry point's `HitAttributeKHR` variable instead.
+                    Bi::HitBarycentrics => return Ok(BindingDecorations::None),
                 };
 
                 use crate::ScalarKind as Sk;
@@ -3285,6 +3559,12 @@ impl Writer {
 
         let id = self.id_gen.next();
         let class = map_storage_class(global_variable.space);
+
+        if let crate::AddressSpace::RayPayload | crate::AddressSpace::IncomingRayPayload =
+            global_variable.space
+        {
+            self.require_any("ray tracing pipelines", &[spirv::Capability::RayTracingKHR])?;
+        }
 
         //self.check(class.required_capabilities())?;
 
@@ -3564,18 +3844,13 @@ impl Writer {
             .iter()
             .flat_map(|entry| entry.function.arguments.iter())
             .any(|arg| has_view_index_check(ir_module, arg.binding.as_ref(), arg.ty));
-        let mut has_ray_query = ir_module.special_types.ray_desc.is_some()
-            | ir_module.special_types.ray_intersection.is_some();
         let has_vertex_return = ir_module.special_types.ray_vertex_return.is_some();
 
-        for (_, &crate::Type { ref inner, .. }) in ir_module.types.iter() {
-            // spirv does not know whether these have vertex return - that is done by us
-            if let &crate::TypeInner::AccelerationStructure { .. }
-            | &crate::TypeInner::RayQuery { .. } = inner
-            {
-                has_ray_query = true
-            }
-        }
+        let rt_uses = ir_module.uses_ray_tracing(ep_index);
+        let has_ray_query = rt_uses.queries;
+        let has_ray_tracing_pipeline = rt_uses.pipelines;
+
+        self.has_ray_tracing_pipeline = has_ray_tracing_pipeline;
 
         if self.physical_layout.version < 0x10300 && has_storage_buffers {
             // enable the storage buffer class on < SPV-1.3
@@ -3602,7 +3877,28 @@ impl Writer {
                 return Err(Error::SpirvVersionTooLow(1, 4));
             }
         }
+        if has_ray_tracing_pipeline {
+            // `SPV_KHR_ray_tracing` requires SPIR-V 1.4. That is also what lets `write_varying`
+            // emit `hit_barycentrics` as a `HitAttributeKHR` variable, since only from 1.4 on does
+            // the `OpEntryPoint` interface cover storage classes other than `Input` and `Output`.
+            //
+            // SPEC: https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_ray_tracing.html
+            let lang_version = self.lang_version();
+            if lang_version.0 <= 1 && lang_version.1 < 4 {
+                return Err(Error::SpirvVersionTooLow(1, 4));
+            }
+            Instruction::extension("SPV_KHR_ray_tracing")
+                .to_words(&mut self.logical_layout.extensions)
+        }
         Instruction::type_void(self.void_type).to_words(&mut self.logical_layout.declarations);
+
+        if ir_module.uses_invocation_reorder() {
+            // Create the `HitObjectAttributeEXT` variable up front, so that we
+            // can list it in the interface of every ray tracing entry point,
+            // whether or not that entry point happens to use it.
+            self.require_hit_objects()?;
+            self.get_hit_object_attribute_var();
+        }
         Instruction::ext_inst_import(self.gl450_ext_inst_id, "GLSL.std.450")
             .to_words(&mut self.logical_layout.ext_inst_imports);
 

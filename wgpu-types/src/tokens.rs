@@ -1,7 +1,9 @@
-use crate::link_to_wgpu_item;
+use macro_rules_attribute::derive;
+
+use crate::{link_to_wgpu_docs, link_to_wgpu_item, ConstDefault};
 
 /// Token of the user agreeing to access experimental features.
-#[derive(Debug, Default, Copy, Clone)]
+#[derive(Debug, ConstDefault!, Copy, Clone, Eq, PartialEq)]
 pub struct ExperimentalFeatures {
     enabled: bool,
 }
@@ -23,7 +25,7 @@ impl ExperimentalFeatures {
     /// access to newer technology sooner, and we can work with users
     /// to fix bugs quicker.
     ///
-    /// Look inside our repo at the [`api-specs`] for more information
+    /// See the [extension documentation][extensions] for more information
     /// on various experimental apis.
     ///
     /// # Safety
@@ -33,7 +35,7 @@ impl ExperimentalFeatures {
     /// - You agree to report any such bugs to us, if you find them.
     ///
     #[doc = link_to_wgpu_item!(struct Features)]
-    /// [`api-specs`]: https://github.com/gfx-rs/wgpu/tree/trunk/docs/api-specs
+    #[doc = link_to_wgpu_docs!(["extensions"]: "documentation/extensions/index.html")]
     pub const unsafe fn enabled() -> Self {
         Self { enabled: true }
     }
@@ -45,7 +47,14 @@ impl ExperimentalFeatures {
 }
 
 /// Token of the user agreeing to use [`LoadOp::DontCare`](crate::LoadOp::DontCare).
-#[derive(Debug, Default, Copy, Clone, Hash, PartialEq, Eq)]
+//
+// Maintenance note: This type MUST NOT implement Default, Deserialize, or anything else which
+// allows safely constructing it. This differs from `ExperimentalFeatures` because it doesn't have
+// an "enabled" flag, because its role is to prevent its container (an enum variant) from being
+// constructed at all. We could change that if necessary (e.g. perhaps for the wgpu trace/player),
+// but if we did, we would have to give `LoadOp::DontCare` a specific fallback behavior when the
+// token is disabled/invalid.
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub struct LoadOpDontCare {
     // Private to prevent construction outside of the unsafe
     // enabled() function.
@@ -72,3 +81,7 @@ impl LoadOpDontCare {
         Self { _private: () }
     }
 }
+
+static_assertions::assert_not_impl_any!(LoadOpDontCare: Default);
+#[cfg(feature = "serde")]
+static_assertions::assert_not_impl_any!(LoadOpDontCare: serde::Deserialize<'static>);

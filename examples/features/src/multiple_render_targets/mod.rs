@@ -45,6 +45,7 @@ impl MultiTargetRenderer {
             format: wgpu::TextureFormat::R8Unorm, // we need only the red channel for black/white image,
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let ball_texture_data = &create_ball_texture_data(WIDTH, HEIGHT);
@@ -75,6 +76,7 @@ impl MultiTargetRenderer {
             mip_level_count: None,
             base_array_layer: 0,
             array_layer_count: None,
+            swizzle: wgpu::TextureComponentSwizzle::default(),
         });
 
         (texture, view)
@@ -397,6 +399,7 @@ impl TextureTargets {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[format],
+            texture_binding_view_dimension: None,
         });
         let green_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
@@ -409,6 +412,7 @@ impl TextureTargets {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[format],
+            texture_binding_view_dimension: None,
         });
         let red_view = red_texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(format),
@@ -537,7 +541,7 @@ pub fn main() {
 }
 
 #[cfg(test)]
-#[wgpu_test::gpu_test]
+#[wgpu_test::apply(wgpu_test::gpu_test!)]
 pub static TEST: crate::framework::ExampleTestParams = crate::framework::ExampleTestParams {
     name: EXAMPLE_NAME,
     image_path: "/examples/features/src/multiple_render_targets/screenshot.png",

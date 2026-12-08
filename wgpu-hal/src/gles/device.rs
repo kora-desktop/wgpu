@@ -1,15 +1,64 @@
 use alloc::{
-    borrow::ToOwned, format, string::String, string::ToString as _, sync::Arc, vec, vec::Vec,
+    borrow::{Cow, ToOwned},
+    format,
+    string::String,
+    string::ToString as _,
+    sync::Arc,
+    vec,
+    vec::Vec,
 };
 use core::{cmp::max, convert::TryInto, num::NonZeroU32, ptr, sync::atomic::Ordering};
 
 use arrayvec::ArrayVec;
 use glow::HasContext;
 use naga::FastHashMap;
+use wgpu_sync::Mutex;
 
-use super::{conv, lock, MaybeMutex, PrivateCapabilities};
+use super::{conv, PrivateCapabilities};
 use crate::auxil::map_naga_stage;
 use crate::TlasInstance;
+
+/// An error importing a texture into the GLES backend.
+#[cfg(all(unix, native))]
+#[derive(Debug, thiserror::Error)]
+pub enum ImportTextureError {
+    /// The device reported an error.
+    #[error(transparent)]
+    Device(#[from] crate::DeviceError),
+    /// The descriptor requests an unsupported texture configuration.
+    #[error("DMA-BUF GLES import supports only a single-layer, single-sampled 2D texture with one mip level")]
+    UnsupportedTextureDescriptor,
+    /// An import parameter cannot be represented as EGLint.
+    #[error("Import parameter {0} does not fit EGLint")]
+    ParameterOutOfRange(&'static str),
+    /// The device was not created from an EGL context.
+    #[error("GLES device was not created from an EGL context")]
+    MissingEglContext,
+    /// The device does not expose an EGL display.
+    #[error("GLES device does not expose an EGLDisplay")]
+    MissingEglDisplay,
+    /// A required EXT_IMAGE_DMA_BUF_IMPORT extension is not supported.
+    #[error("EXT_IMAGE_DMA_BUF_IMPORT is not supported")]
+    MissingImageDmaBufImportExtension,
+    /// A required EXT_IMAGE_DMA_BUF_IMPORT_MODIFIERS extension is not supported.
+    #[error("EXT_IMAGE_DMA_BUF_IMPORT_MODIFIERS is not supported")]
+    MissingImageDmaBufImportModifiersExtension,
+    /// A required GL or EGL function is unavailable.
+    #[error("GL or EGL entry point {0} is unavailable")]
+    MissingEntryPoint(&'static str),
+    /// EGL image creation failed.
+    #[error("eglCreateImageKHR failed: {0:?}")]
+    EglImageCreation(#[source] Option<khronos_egl::Error>),
+    /// EGL image destruction failed.
+    #[error("eglDestroyImageKHR failed: {0:?}")]
+    EglImageDestruction(#[source] Option<khronos_egl::Error>),
+    /// GL texture creation failed.
+    #[error("Failed to create GL texture: {0}")]
+    GlTextureCreation(String),
+    /// Failed to bind or configure the imported texture.
+    #[error("Failed to bind or configure the imported texture with error {gl_error:#x}")]
+    BindAndConfigure { gl_error: u32 },
+}
 
 type ShaderStage<'a> = (
     naga::ShaderStage,
@@ -56,7 +105,7 @@ impl CompilationContext<'_> {
             log::trace!(
                 "Rebind buffer: {:?} -> {}, register={:?}, slot={}",
                 var.name.as_ref(),
-                &name,
+                name,
                 register,
                 slot
             );
@@ -170,12 +219,395 @@ impl super::Device {
         }
     }
 
+    /// Imports a single-plane DMA-BUF as a GLES `GL_TEXTURE_2D` without copying.
+    /// `None` for `drm_modifier` requests an implicit layout.
+    /// The supplied FD is closed on both success and failure. The EGL image is
+    /// destroyed after binding; the GL texture retains the imported storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImportTextureError`] if the texture configuration is unsupported,
+    /// an import parameter does not fit EGLint, required EGL resources, extensions
+    /// or entry points are unavailable, or a GL or EGL operation fails.
+    ///
+    /// # Safety
+    ///
+    /// - `fd`, `drm_format`, `stride`, `offset` and `drm_modifier` must describe
+    ///   the same DMA-BUF allocation.
+    /// - `desc` must be valid (consider calling `wgpu_core::Device::validate_texture_descriptor`)
+    ///   and must accurately describe the texture being imported (including `drm_format`)
+    /// - Only one 2D plane, one array layer, one mip level and one sample are
+    ///   currently supported.
+    /// - Synchronization with the DMA-BUF producer must be handled separately.
+    #[cfg(all(unix, native))]
+    pub unsafe fn texture_from_dmabuf_fd(
+        &self,
+        fd: std::os::fd::OwnedFd,
+        desc: &crate::TextureDescriptor,
+        drm_format: u32,
+        drm_modifier: Option<u64>,
+        stride: u64,
+        offset: u64,
+    ) -> Result<super::Texture, ImportTextureError> {
+        use core::ffi::c_void;
+        use core::ptr;
+        use glow::HasContext as _;
+        use std::os::fd::AsRawFd as _;
+
+        const LINUX_DMA_BUF_EXT: khronos_egl::Enum = 0x3270;
+        const LINUX_DRM_FOURCC_EXT: khronos_egl::Int = 0x3271;
+        const DMA_BUF_PLANE0_FD_EXT: khronos_egl::Int = 0x3272;
+        const DMA_BUF_PLANE0_OFFSET_EXT: khronos_egl::Int = 0x3273;
+        const DMA_BUF_PLANE0_PITCH_EXT: khronos_egl::Int = 0x3274;
+        const DMA_BUF_PLANE0_MODIFIER_LO_EXT: khronos_egl::Int = 0x3443;
+        const DMA_BUF_PLANE0_MODIFIER_HI_EXT: khronos_egl::Int = 0x3444;
+
+        let context = self.context();
+        let raw_texture = {
+            // Release the context lock once the GL import operations are complete.
+            let gl = context.lock();
+            let error = unsafe { gl.get_error() };
+            if error != glow::NO_ERROR {
+                log::warn!("Pre-existing GL error blocks DMA-BUF texture import: {error:#x}");
+                return Err(ImportTextureError::Device(crate::DeviceError::Unexpected));
+            }
+
+            if desc.dimension != wgt::TextureDimension::D2
+                || desc.size.depth_or_array_layers != 1
+                || desc.mip_level_count != 1
+                || desc.sample_count != 1
+                || desc.format.is_multi_planar_format()
+            {
+                return Err(ImportTextureError::UnsupportedTextureDescriptor);
+            }
+
+            let width = i32::try_from(desc.size.width)
+                .map_err(|_| ImportTextureError::ParameterOutOfRange("width"))?;
+
+            let height = i32::try_from(desc.size.height)
+                .map_err(|_| ImportTextureError::ParameterOutOfRange("height"))?;
+
+            let stride = i32::try_from(stride)
+                .map_err(|_| ImportTextureError::ParameterOutOfRange("stride"))?;
+
+            let offset = i32::try_from(offset)
+                .map_err(|_| ImportTextureError::ParameterOutOfRange("offset"))?;
+
+            let drm_format = i32::try_from(drm_format)
+                .map_err(|_| ImportTextureError::ParameterOutOfRange("drm_format"))?;
+
+            let egl = context
+                .egl_instance()
+                .ok_or(ImportTextureError::MissingEglContext)?;
+
+            let display = *context
+                .raw_display()
+                .ok_or(ImportTextureError::MissingEglDisplay)?;
+
+            let caps = self.shared.private_caps;
+            if !caps.contains(PrivateCapabilities::EGL_IMAGE_DMA_BUF_IMPORT) {
+                return Err(ImportTextureError::MissingImageDmaBufImportExtension);
+            }
+
+            if drm_modifier.is_some()
+                && !caps.contains(PrivateCapabilities::EGL_IMAGE_DMA_BUF_IMPORT_MODIFIERS)
+            {
+                return Err(ImportTextureError::MissingImageDmaBufImportModifiersExtension);
+            }
+
+            let create_image: unsafe extern "system" fn(
+                display: *mut c_void,
+                context: *mut c_void,
+                target: u32,
+                buffer: *mut c_void,
+                attributes: *const i32,
+            ) -> *mut c_void = {
+                let address = egl
+                    .get_proc_address("eglCreateImageKHR")
+                    .ok_or(ImportTextureError::MissingEntryPoint("eglCreateImageKHR"))?;
+
+                unsafe { core::mem::transmute(address) }
+            };
+
+            let destroy_image: unsafe extern "system" fn(
+                display: *mut c_void,
+                image: *mut c_void,
+            ) -> u32 = {
+                let address = egl
+                    .get_proc_address("eglDestroyImageKHR")
+                    .ok_or(ImportTextureError::MissingEntryPoint("eglDestroyImageKHR"))?;
+
+                unsafe { core::mem::transmute(address) }
+            };
+
+            let image_target_texture: unsafe extern "system" fn(target: u32, image: *mut c_void) = {
+                let address = egl.get_proc_address("glEGLImageTargetTexture2DOES").ok_or(
+                    ImportTextureError::MissingEntryPoint("glEGLImageTargetTexture2DOES"),
+                )?;
+
+                unsafe { core::mem::transmute(address) }
+            };
+
+            let mut attributes = vec![
+                khronos_egl::WIDTH,
+                width,
+                khronos_egl::HEIGHT,
+                height,
+                LINUX_DRM_FOURCC_EXT,
+                drm_format,
+                DMA_BUF_PLANE0_FD_EXT,
+                fd.as_raw_fd(),
+                DMA_BUF_PLANE0_OFFSET_EXT,
+                offset,
+                DMA_BUF_PLANE0_PITCH_EXT,
+                stride,
+            ];
+
+            if let Some(modifier) = drm_modifier {
+                let modifier_low = modifier as u32;
+                let modifier_high = (modifier >> 32) as u32;
+
+                attributes.extend_from_slice(&[
+                    DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+                    modifier_low as i32,
+                    DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+                    modifier_high as i32,
+                ]);
+            }
+
+            attributes.push(khronos_egl::NONE);
+
+            let egl_image = unsafe {
+                create_image(
+                    display.as_ptr(),
+                    ptr::null_mut(),
+                    LINUX_DMA_BUF_EXT,
+                    ptr::null_mut(),
+                    attributes.as_ptr(),
+                )
+            };
+
+            if egl_image.is_null() {
+                /*
+                 * EGL never takes ownership of the fd. OwnedFd closes it
+                 * automatically when this function returns.
+                 */
+                return Err(ImportTextureError::EglImageCreation(egl.get_error()));
+            }
+
+            let raw_texture = match unsafe { gl.create_texture() } {
+                Ok(texture) => texture,
+                Err(error) => {
+                    if unsafe { destroy_image(display.as_ptr(), egl_image) } == 0 {
+                        log::error!(
+                            "eglDestroyImageKHR failed after GL texture creation failure: {:?}",
+                            egl.get_error()
+                        );
+                    }
+
+                    return Err(ImportTextureError::GlTextureCreation(error));
+                }
+            };
+
+            let gl_error = unsafe {
+                let mut error = gl.get_error();
+                if error == glow::NO_ERROR {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(raw_texture));
+                    error = gl.get_error();
+                }
+
+                if error == glow::NO_ERROR {
+                    image_target_texture(glow::TEXTURE_2D, egl_image);
+                    error = gl.get_error();
+                }
+
+                if error == glow::NO_ERROR {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, 0);
+                    error = gl.get_error();
+                }
+
+                if error == glow::NO_ERROR {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
+                    error = gl.get_error();
+                }
+
+                if error == glow::NO_ERROR {
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                    error = gl.get_error();
+                }
+
+                error
+            };
+
+            if gl_error != glow::NO_ERROR {
+                unsafe {
+                    gl.delete_texture(raw_texture);
+                }
+
+                if unsafe { destroy_image(display.as_ptr(), egl_image) } == 0 {
+                    log::error!(
+                        "eglDestroyImageKHR failed after GL texture import failure: {:?}",
+                        egl.get_error()
+                    );
+                }
+
+                return Err(ImportTextureError::BindAndConfigure { gl_error });
+            }
+
+            // The GL texture retains the image storage, so the EGLImage is no longer needed.
+            if unsafe { destroy_image(display.as_ptr(), egl_image) } == 0 {
+                let error = egl.get_error();
+                unsafe { gl.delete_texture(raw_texture) };
+                return Err(ImportTextureError::EglImageDestruction(error));
+            }
+
+            raw_texture
+        };
+
+        Ok(unsafe { self.texture_from_raw(raw_texture.0, desc, None) })
+    }
+
+    /// Wrap an existing `WebGlTexture` as a wgpu-hal texture, without copying.
+    ///
+    /// The handle is always externally owned: unlike `texture_from_raw` (the
+    /// native import), where a [`None`] callback transfers ownership of the raw GL name,
+    /// wgpu-hal never deletes a `WebGlTexture` — it is a GC-managed JS handle,
+    /// like the `GpuTexture`s the WebGPU backend wraps. If `drop_callback` is
+    /// [`Some`], it fires once wgpu-hal is done with the handle; deleting the
+    /// texture at that point, if desired, is the callback's job.
+    ///
+    /// `view_dimension` selects the texture's bind target (`D2` →
+    /// `TEXTURE_2D`, `D2Array` → `TEXTURE_2D_ARRAY`, `Cube` →
+    /// `TEXTURE_CUBE_MAP`, `D3` → `TEXTURE_3D`) and must match the type
+    /// `handle` was created as; it cannot be inferred from `desc`.
+    ///
+    /// `handle` must have been created by this device's
+    /// `WebGl2RenderingContext`, match `desc`, and stay valid until wgpu-hal
+    /// is done with it. Violations yield GL errors rather than memory
+    /// unsafety, which is why this method is not `unsafe`.
+    #[cfg(webgl)]
+    pub fn texture_from_webgl_handle(
+        &self,
+        handle: web_sys::WebGlTexture,
+        desc: &crate::TextureDescriptor,
+        view_dimension: wgt::TextureViewDimension,
+        drop_callback: Option<crate::DropCallback>,
+    ) -> super::Texture {
+        assert_eq!(
+            view_dimension.compatible_texture_dimension(),
+            desc.dimension,
+            "view_dimension {view_dimension:?} is incompatible with the descriptor's dimension",
+        );
+
+        // SAFETY: glow marks this `unsafe` as it does all GL entry points, but
+        // it only inserts the handle into glow's slotmap; every later use of
+        // the key goes through browser-validated WebGL calls.
+        let raw = unsafe { self.shared.context.lock().register_external_texture(handle) };
+
+        super::Texture {
+            inner: super::TextureInner::Texture {
+                raw,
+                target: super::Texture::target_for_view_dimension(view_dimension),
+            },
+            // Always a guard, even without a callback: its presence is what
+            // marks the handle as externally owned in `destroy_texture`.
+            drop_guard: Some(crate::DropGuard::external(drop_callback)),
+            mip_level_count: desc.mip_level_count,
+            array_layer_count: desc.array_layer_count(),
+            format: desc.format,
+            format_desc: self.shared.describe_texture_format(desc.format),
+            copy_size: desc.copy_extent(),
+        }
+    }
+
+    /// Borrow the underlying `WebGlTexture` for a wgpu-hal texture, if it is a
+    /// plain GL texture on the WebGL backend.
+    ///
+    /// Works for both normally-created textures and textures imported via
+    /// [`Self::texture_from_webgl_handle`]. Returns `None` for renderbuffers /
+    /// framebuffers or if the glow slot is dead.
+    #[cfg(webgl)]
+    pub fn webgl_texture_handle(&self, texture: &super::Texture) -> Option<web_sys::WebGlTexture> {
+        match texture.inner {
+            super::TextureInner::Texture { raw, .. } => {
+                self.shared.context.lock().as_web_gl_texture(raw)
+            }
+            _ => None,
+        }
+    }
+
+    /// # Safety
+    ///
+    /// - `name` must be a non-zero GL buffer name created respecting `desc`.
+    /// - The buffer's storage size must be at least `desc.size`.
+    /// - If `desc.usage` includes [`BufferUses::MAP_READ`](wgt::BufferUses::MAP_READ) or
+    ///   [`BufferUses::MAP_WRITE`](wgt::BufferUses::MAP_WRITE), the GL buffer must have
+    ///   been allocated with `glBufferStorage` (or equivalent) using flags compatible
+    ///   with persistent mapping (`GL_MAP_PERSISTENT_BIT` plus matching read/write/coherent
+    ///   bits). Buffers created with the legacy `glBufferData` family cannot be mapped
+    ///   through this path.
+    /// - If `drop_callback` is [`None`], wgpu-hal will take ownership of the buffer and
+    ///   call `glDeleteBuffers` on it. If `drop_callback` is [`Some`], the buffer must
+    ///   remain valid until the callback is invoked.
+    #[cfg(any(native, Emscripten))]
+    pub unsafe fn buffer_from_raw(
+        &self,
+        name: NonZeroU32,
+        desc: &crate::BufferDescriptor,
+        drop_callback: Option<crate::DropCallback>,
+    ) -> super::Buffer {
+        let target = if desc.usage.contains(wgt::BufferUses::INDEX) {
+            glow::ELEMENT_ARRAY_BUFFER
+        } else {
+            glow::ARRAY_BUFFER
+        };
+
+        let is_host_visible = desc
+            .usage
+            .intersects(wgt::BufferUses::MAP_READ | wgt::BufferUses::MAP_WRITE);
+        let is_coherent = desc
+            .memory_flags
+            .contains(crate::MemoryFlags::PREFER_COHERENT);
+
+        let mut map_flags = 0;
+        if desc.usage.contains(wgt::BufferUses::MAP_READ) {
+            map_flags |= glow::MAP_READ_BIT;
+        }
+        if desc.usage.contains(wgt::BufferUses::MAP_WRITE) {
+            map_flags |= glow::MAP_WRITE_BIT;
+        }
+        if is_host_visible {
+            map_flags |= glow::MAP_PERSISTENT_BIT;
+            if is_coherent {
+                map_flags |= glow::MAP_COHERENT_BIT;
+            }
+        }
+        if !is_coherent && desc.usage.contains(wgt::BufferUses::MAP_WRITE) {
+            map_flags |= glow::MAP_FLUSH_EXPLICIT_BIT;
+        }
+
+        self.counters.buffers.add(1);
+
+        super::Buffer {
+            raw: Some(glow::NativeBuffer(name)),
+            target,
+            map_flags,
+            map_state: Arc::new(Mutex::new(super::BufferMapState {
+                mapped: false,
+                data: None,
+                offset_of_current_mapping: 0,
+            })),
+            drop_guard: crate::DropGuard::from_option(drop_callback).map(Arc::new),
+        }
+    }
+
     unsafe fn compile_shader(
         gl: &glow::Context,
         shader: &str,
         naga_stage: naga::ShaderStage,
-        #[cfg_attr(target_arch = "wasm32", allow(unused))] label: Option<&str>,
+        #[cfg_attr(target_family = "wasm", allow(unused))] label: Option<&str>,
     ) -> Result<glow::Shader, crate::PipelineError> {
+        profiling::scope!("GL compile shader");
         let target = match naga_stage {
             naga::ShaderStage::Vertex => glow::VERTEX_SHADER,
             naga::ShaderStage::Fragment => glow::FRAGMENT_SHADER,
@@ -217,108 +649,142 @@ impl super::Device {
         }
     }
 
-    fn create_shader(
+    fn translate_shader(
         gl: &glow::Context,
         naga_stage: naga::ShaderStage,
         stage: &crate::ProgrammableStage<super::ShaderModule>,
         context: CompilationContext,
         program: glow::Program,
-    ) -> Result<glow::Shader, crate::PipelineError> {
-        use naga::back::glsl;
-        let pipeline_options = glsl::PipelineOptions {
-            shader_stage: naga_stage,
-            entry_point: stage.entry_point.to_owned(),
-            multiview: context
-                .multiview_mask
-                .map(|a| NonZeroU32::new(a.get().count_ones()).unwrap()),
+    ) -> Result<String, crate::PipelineError> {
+        profiling::scope!("naga to GLSL");
+        let source = 'outer: {
+            use naga::back::glsl;
+            let pipeline_options = glsl::PipelineOptions {
+                shader_stage: naga_stage,
+                entry_point: stage.entry_point.to_owned(),
+                multiview: context
+                    .multiview_mask
+                    .map(|a| NonZeroU32::new(a.get().count_ones()).unwrap()),
+            };
+
+            let naga = match stage.module.source {
+                super::ShaderModuleSource::Naga(ref naga) => naga,
+                super::ShaderModuleSource::Passthrough { ref source } => {
+                    break 'outer Cow::Borrowed(source);
+                }
+            };
+
+            let (module, info) = naga::back::pipeline_constants::process_overrides(
+                &naga.module,
+                &naga.info,
+                Some((naga_stage, stage.entry_point)),
+                stage.constants,
+            )
+            .map_err(|e| {
+                let msg = format!("{e}");
+                crate::PipelineError::PipelineConstants(map_naga_stage(naga_stage), msg)
+            })?;
+
+            let entry_point_index = module
+                .entry_points
+                .iter()
+                .position(|ep| ep.name.as_str() == stage.entry_point)
+                .ok_or(crate::PipelineError::EntryPoint(naga_stage))?;
+
+            use naga::proc::BoundsCheckPolicy;
+            // The image bounds checks require the TEXTURE_LEVELS feature available in GL core 4.3+.
+            let version = gl.version();
+            let image_check = if !version.is_embedded && (version.major, version.minor) >= (4, 3) {
+                BoundsCheckPolicy::ReadZeroSkipWrite
+            } else {
+                BoundsCheckPolicy::Unchecked
+            };
+
+            // Other bounds check are either provided by glsl or not implemented yet.
+            let policies = naga::proc::BoundsCheckPolicies {
+                index: BoundsCheckPolicy::Unchecked,
+                buffer: BoundsCheckPolicy::Unchecked,
+                image_load: image_check,
+                binding_array: BoundsCheckPolicy::Unchecked,
+            };
+
+            let mut output = String::new();
+            let needs_temp_options = stage.zero_initialize_workgroup_memory
+                != context.layout.naga_options.zero_initialize_workgroup_memory;
+            let mut temp_options;
+            let naga_options = if needs_temp_options {
+                // We use a conditional here, as cloning the naga_options could be expensive
+                // That is, we want to avoid doing that unless we cannot avoid it
+                temp_options = context.layout.naga_options.clone();
+                temp_options.zero_initialize_workgroup_memory =
+                    stage.zero_initialize_workgroup_memory;
+                &temp_options
+            } else {
+                &context.layout.naga_options
+            };
+            let mut writer = glsl::Writer::new(
+                &mut output,
+                &module,
+                &info,
+                naga_options,
+                &pipeline_options,
+                policies,
+            )
+            .map_err(|e| {
+                let msg = format!("{e}");
+                crate::PipelineError::Linkage(map_naga_stage(naga_stage), msg)
+            })?;
+
+            let reflection_info = writer.write().map_err(|e| {
+                let msg = format!("{e}");
+                crate::PipelineError::Linkage(map_naga_stage(naga_stage), msg)
+            })?;
+
+            log::debug!("Naga generated shader:\n{output}");
+
+            context.consume_reflection(
+                gl,
+                &module,
+                info.get_entry_point(entry_point_index),
+                reflection_info,
+                naga_stage,
+                program,
+            );
+            Cow::Owned(output)
         };
 
-        let (module, info) = naga::back::pipeline_constants::process_overrides(
-            &stage.module.source.module,
-            &stage.module.source.info,
-            Some((naga_stage, stage.entry_point)),
-            stage.constants,
-        )
-        .map_err(|e| {
-            let msg = format!("{e}");
-            crate::PipelineError::PipelineConstants(map_naga_stage(naga_stage), msg)
-        })?;
-
-        let entry_point_index = module
-            .entry_points
-            .iter()
-            .position(|ep| ep.name.as_str() == stage.entry_point)
-            .ok_or(crate::PipelineError::EntryPoint(naga_stage))?;
-
-        use naga::proc::BoundsCheckPolicy;
-        // The image bounds checks require the TEXTURE_LEVELS feature available in GL core 4.3+.
-        let version = gl.version();
-        let image_check = if !version.is_embedded && (version.major, version.minor) >= (4, 3) {
-            BoundsCheckPolicy::ReadZeroSkipWrite
-        } else {
-            BoundsCheckPolicy::Unchecked
-        };
-
-        // Other bounds check are either provided by glsl or not implemented yet.
-        let policies = naga::proc::BoundsCheckPolicies {
-            index: BoundsCheckPolicy::Unchecked,
-            buffer: BoundsCheckPolicy::Unchecked,
-            image_load: image_check,
-            binding_array: BoundsCheckPolicy::Unchecked,
-        };
-
-        let mut output = String::new();
-        let needs_temp_options = stage.zero_initialize_workgroup_memory
-            != context.layout.naga_options.zero_initialize_workgroup_memory;
-        let mut temp_options;
-        let naga_options = if needs_temp_options {
-            // We use a conditional here, as cloning the naga_options could be expensive
-            // That is, we want to avoid doing that unless we cannot avoid it
-            temp_options = context.layout.naga_options.clone();
-            temp_options.zero_initialize_workgroup_memory = stage.zero_initialize_workgroup_memory;
-            &temp_options
-        } else {
-            &context.layout.naga_options
-        };
-        let mut writer = glsl::Writer::new(
-            &mut output,
-            &module,
-            &info,
-            naga_options,
-            &pipeline_options,
-            policies,
-        )
-        .map_err(|e| {
-            let msg = format!("{e}");
-            crate::PipelineError::Linkage(map_naga_stage(naga_stage), msg)
-        })?;
-
-        let reflection_info = writer.write().map_err(|e| {
-            let msg = format!("{e}");
-            crate::PipelineError::Linkage(map_naga_stage(naga_stage), msg)
-        })?;
-
-        log::debug!("Naga generated shader:\n{output}");
-
-        context.consume_reflection(
-            gl,
-            &module,
-            info.get_entry_point(entry_point_index),
-            reflection_info,
-            naga_stage,
-            program,
-        );
-
-        unsafe { Self::compile_shader(gl, &output, naga_stage, stage.module.label.as_deref()) }
+        Ok(source.into_owned())
     }
 
+    /// Builds a pipeline's program on a context sharing objects with the adapter's, so frames
+    /// go on while it compiles, or on the adapter's where there is none.
     unsafe fn create_pipeline<'a>(
+        &self,
+        shaders: ArrayVec<ShaderStage<'a>, { crate::MAX_CONCURRENT_SHADER_STAGES }>,
+        layout: &super::PipelineLayout,
+        label: Option<&str>,
+        multiview_mask: Option<NonZeroU32>,
+        cache: Option<&super::PipelineCache>,
+    ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
+        #[cfg(not(any(windows, webgl)))]
+        if let Some(gl) = self.shared.context.lock_compile() {
+            profiling::scope!("GL build on compile context");
+            return unsafe {
+                self.create_pipeline_on(&gl, shaders, layout, label, multiview_mask, cache)
+            };
+        }
+        let gl = &self.shared.context.lock();
+        unsafe { self.create_pipeline_on(gl, shaders, layout, label, multiview_mask, cache) }
+    }
+
+    unsafe fn create_pipeline_on<'a>(
         &self,
         gl: &glow::Context,
         shaders: ArrayVec<ShaderStage<'a>, { crate::MAX_CONCURRENT_SHADER_STAGES }>,
         layout: &super::PipelineLayout,
-        #[cfg_attr(target_arch = "wasm32", allow(unused))] label: Option<&str>,
+        #[cfg_attr(target_family = "wasm", allow(unused))] label: Option<&str>,
         multiview_mask: Option<NonZeroU32>,
+        cache: Option<&super::PipelineCache>,
     ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
         let mut program_stages = ArrayVec::new();
         let group_to_binding_to_slot = layout
@@ -335,33 +801,55 @@ impl super::Device {
                 constant_hash: Self::create_constant_hash(stage),
             });
         }
-        let mut guard = self
-            .shared
-            .program_cache
-            .try_lock()
-            .expect("Couldn't acquire program_cache lock");
-        // This guard ensures that we can't accidentally destroy a program whilst we're about to reuse it
-        // The only place that destroys a pipeline is also locking on `program_cache`
-        let program = guard
-            .entry(super::ProgramCacheKey {
-                stages: program_stages,
-                group_to_binding_to_slot: group_to_binding_to_slot.into_boxed_slice(),
-            })
-            .or_insert_with(|| unsafe {
-                Self::create_program(
-                    gl,
-                    shaders,
-                    layout,
-                    label,
-                    multiview_mask,
-                    self.shared.shading_language_version,
-                    self.shared.private_caps,
-                )
-            })
-            .to_owned()?;
-        drop(guard);
+        let key = super::ProgramCacheKey {
+            stages: program_stages,
+            group_to_binding_to_slot: group_to_binding_to_slot.into_boxed_slice(),
+        };
+        // A program is only taken from the cache under its lock, where a destroy checks it is
+        // unused before deleting it.
+        if let Some(program) = self.shared.program_cache.lock().get(&key) {
+            return program.clone();
+        }
 
-        Ok(program)
+        // Other threads may build pipelines while this one compiles.
+        let program = unsafe {
+            Self::create_program(
+                gl,
+                shaders,
+                layout,
+                label,
+                multiview_mask,
+                self.shared.shading_language_version,
+                self.shared.private_caps,
+                cache,
+            )
+        };
+
+        match self.shared.program_cache.lock().entry(key) {
+            hashbrown::hash_map::Entry::Occupied(built) => {
+                // Another thread built the same program meanwhile.
+                if let Ok(ref program) = program {
+                    unsafe { gl.delete_program(program.program) };
+                }
+                built.get().clone()
+            }
+            hashbrown::hash_map::Entry::Vacant(entry) => entry.insert(program).clone(),
+        }
+    }
+
+    /// Deletes a pipeline's program once no other pipeline uses it.
+    unsafe fn release_program(&self, inner: Arc<super::PipelineInner>) {
+        let gl = &self.shared.context.lock();
+        let mut program_cache = self.shared.program_cache.lock();
+        // The pipeline and `program_cache` hold the last references when no other pipeline
+        // does; a new one is only taken under `program_cache`'s lock, held here.
+        if Arc::strong_count(&inner) == 2 {
+            program_cache.retain(|_, v| match *v {
+                Ok(ref p) => p.program != inner.program,
+                Err(_) => false,
+            });
+            unsafe { gl.delete_program(inner.program) };
+        }
     }
 
     fn create_constant_hash(stage: &crate::ProgrammableStage<super::ShaderModule>) -> Vec<u8> {
@@ -375,14 +863,16 @@ impl super::Device {
         buf
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn create_program<'a>(
         gl: &glow::Context,
         shaders: ArrayVec<ShaderStage<'a>, { crate::MAX_CONCURRENT_SHADER_STAGES }>,
         layout: &super::PipelineLayout,
-        #[cfg_attr(target_arch = "wasm32", allow(unused))] label: Option<&str>,
+        #[cfg_attr(target_family = "wasm", allow(unused))] label: Option<&str>,
         multiview_mask: Option<NonZeroU32>,
         glsl_version: naga::back::glsl::Version,
         private_caps: PrivateCapabilities,
+        cache: Option<&super::PipelineCache>,
     ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
         let glsl_version = match glsl_version {
             naga::back::glsl::Version::Embedded { version, .. } => format!("{version} es"),
@@ -401,7 +891,7 @@ impl super::Device {
         let mut immediates_items = ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
         let mut sampler_map = [None; super::MAX_TEXTURE_SLOTS];
         let mut has_stages = wgt::ShaderStages::empty();
-        let mut shaders_to_delete = ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
+        let mut sources = ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
         let mut clip_distance_count = 0;
 
         for &(naga_stage, stage) in &shaders {
@@ -419,43 +909,78 @@ impl super::Device {
                 clip_distance_count: &mut clip_distance_count,
             };
 
-            let shader = Self::create_shader(gl, naga_stage, stage, context, program)?;
-            shaders_to_delete.push(shader);
+            let source = Self::translate_shader(gl, naga_stage, stage, context, program)?;
+            sources.push((naga_stage, source, stage.module.label.as_deref()));
         }
 
         // Create empty fragment shader if only vertex shader is present
         if has_stages == wgt::ShaderStages::VERTEX {
-            let shader_src = format!("#version {glsl_version}\n void main(void) {{}}",);
             log::debug!("Only vertex shader is present. Creating an empty fragment shader",);
-            let shader = unsafe {
-                Self::compile_shader(
-                    gl,
-                    &shader_src,
-                    naga::ShaderStage::Fragment,
-                    Some("(wgpu internal) dummy fragment shader"),
-                )
-            }?;
-            shaders_to_delete.push(shader);
+            sources.push((
+                naga::ShaderStage::Fragment,
+                format!("#version {glsl_version}\n void main(void) {{}}"),
+                Some("(wgpu internal) dummy fragment shader"),
+            ));
         }
 
-        for &shader in shaders_to_delete.iter() {
-            unsafe { gl.attach_shader(program, shader) };
-        }
-        unsafe { gl.link_program(program) };
+        // A binary only fits the exact sources it was linked from, so they are its key. The
+        // driver's identity is checked when the cache is created.
+        let cached = cache.map(|cache| {
+            let mut key = String::new();
+            for (naga_stage, source, _) in &sources {
+                key.push_str(&format!("{naga_stage:?}\n{source}\n"));
+            }
+            (cache, key)
+        });
+        let loaded = cached
+            .as_ref()
+            .is_some_and(|(cache, key)| unsafe { cache.load(gl, program, key) });
 
-        for shader in shaders_to_delete {
-            unsafe { gl.delete_shader(shader) };
-        }
+        if !loaded {
+            if cached.is_some() {
+                unsafe { gl.program_binary_retrievable_hint(program, true) };
+            }
 
-        log::debug!("\tLinked program {program:?}");
+            let mut shaders_to_delete =
+                ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
+            for (naga_stage, source, label) in &sources {
+                match unsafe { Self::compile_shader(gl, source, *naga_stage, *label) } {
+                    Ok(shader) => shaders_to_delete.push(shader),
+                    Err(error) => {
+                        for shader in shaders_to_delete {
+                            unsafe { gl.delete_shader(shader) };
+                        }
+                        return Err(error);
+                    }
+                }
+            }
 
-        let linked_ok = unsafe { gl.get_program_link_status(program) };
-        let msg = unsafe { gl.get_program_info_log(program) };
-        if !linked_ok {
-            return Err(crate::PipelineError::Linkage(has_stages, msg));
-        }
-        if !msg.is_empty() {
-            log::debug!("\tLink message: {msg}");
+            for &shader in shaders_to_delete.iter() {
+                unsafe { gl.attach_shader(program, shader) };
+            }
+            {
+                profiling::scope!("GL link program");
+                unsafe { gl.link_program(program) };
+            }
+
+            for shader in shaders_to_delete {
+                unsafe { gl.delete_shader(shader) };
+            }
+
+            log::debug!("\tLinked program {program:?}");
+
+            let linked_ok = unsafe { gl.get_program_link_status(program) };
+            let msg = unsafe { gl.get_program_info_log(program) };
+            if !linked_ok {
+                return Err(crate::PipelineError::Linkage(has_stages, msg));
+            }
+            if !msg.is_empty() {
+                log::debug!("\tLink message: {msg}");
+            }
+
+            if let Some((cache, key)) = cached {
+                unsafe { cache.store(gl, program, key) };
+            }
         }
 
         if !private_caps.contains(PrivateCapabilities::SHADER_BINDING_LAYOUT) {
@@ -486,17 +1011,14 @@ impl super::Device {
 
         let mut uniforms = ArrayVec::new();
 
-        for (stage_idx, stage_items) in immediates_items.into_iter().enumerate() {
+        for stage_items in immediates_items {
             for item in stage_items {
-                let naga_module = &shaders[stage_idx].1.module.source.module;
-                let type_inner = &naga_module.types[item.ty].inner;
-
                 let location = unsafe { gl.get_uniform_location(program, &item.access_path) };
 
                 log::trace!(
                     "immediate data item: name={}, ty={:?}, offset={}, location={:?}",
                     item.access_path,
-                    type_inner,
+                    item.ty,
                     item.offset,
                     location,
                 );
@@ -505,8 +1027,8 @@ impl super::Device {
                     uniforms.push(super::ImmediateDesc {
                         location,
                         offset: item.offset,
-                        size_bytes: type_inner.size(naga_module.to_ctx()),
-                        ty: type_inner.clone(),
+                        size_bytes: item.size_bytes,
+                        ty: item.ty,
                     });
                 }
             }
@@ -535,7 +1057,7 @@ impl crate::Device for super::Device {
     unsafe fn create_buffer(
         &self,
         desc: &crate::BufferDescriptor,
-    ) -> Result<super::Buffer, crate::DeviceError> {
+    ) -> Result<(super::Buffer, wgt::BufferAddress), crate::DeviceError> {
         let target = if desc.usage.contains(wgt::BufferUses::INDEX) {
             glow::ELEMENT_ARRAY_BUFFER
         } else {
@@ -552,14 +1074,20 @@ impl crate::Device for super::Device {
                 .contains(PrivateCapabilities::BUFFER_ALLOCATION);
 
         if emulate_map && desc.usage.intersects(wgt::BufferUses::MAP_WRITE) {
-            return Ok(super::Buffer {
-                raw: None,
-                target,
-                size: desc.size,
-                map_flags: 0,
-                data: Some(Arc::new(MaybeMutex::new(vec![0; desc.size as usize]))),
-                offset_of_current_mapping: Arc::new(MaybeMutex::new(0)),
-            });
+            return Ok((
+                super::Buffer {
+                    raw: None,
+                    target,
+                    map_flags: 0,
+                    map_state: Arc::new(Mutex::new(super::BufferMapState {
+                        mapped: false,
+                        data: Some(vec![0; desc.size as usize]),
+                        offset_of_current_mapping: 0,
+                    })),
+                    drop_guard: None,
+                },
+                desc.size,
+            ));
         }
 
         let gl = &self.shared.context.lock();
@@ -645,28 +1173,40 @@ impl crate::Device for super::Device {
         }
 
         let data = if emulate_map && desc.usage.contains(wgt::BufferUses::MAP_READ) {
-            Some(Arc::new(MaybeMutex::new(vec![0; desc.size as usize])))
+            Some(vec![0; desc.size as usize])
         } else {
             None
         };
 
         self.counters.buffers.add(1);
 
-        Ok(super::Buffer {
-            raw,
-            target,
-            size: desc.size,
-            map_flags,
-            data,
-            offset_of_current_mapping: Arc::new(MaybeMutex::new(0)),
-        })
+        Ok((
+            super::Buffer {
+                raw,
+                target,
+                map_flags,
+                map_state: Arc::new(Mutex::new(super::BufferMapState {
+                    mapped: false,
+                    data,
+                    offset_of_current_mapping: 0,
+                })),
+                drop_guard: None,
+            },
+            desc.size,
+        ))
     }
 
     unsafe fn destroy_buffer(&self, buffer: super::Buffer) {
-        if let Some(raw) = buffer.raw {
-            let gl = &self.shared.context.lock();
-            unsafe { gl.delete_buffer(raw) };
+        if buffer.drop_guard.is_none() {
+            if let Some(raw) = buffer.raw {
+                let gl = &self.shared.context.lock();
+                unsafe { gl.delete_buffer(raw) };
+            }
         }
+
+        // For clarity, we explicitly drop the drop guard. Although this has no real semantic effect as the
+        // end of the scope will drop the drop guard since this function takes ownership of the buffer.
+        drop(buffer.drop_guard);
 
         self.counters.buffers.sub(1);
     }
@@ -683,27 +1223,43 @@ impl crate::Device for super::Device {
         let is_coherent = buffer.map_flags & glow::MAP_COHERENT_BIT != 0;
         let ptr = match buffer.raw {
             None => {
-                let mut vec = lock(buffer.data.as_ref().unwrap());
+                let mut map_state = buffer.map_state.lock();
+                let vec = map_state.data.as_mut().unwrap();
                 let slice = &mut vec.as_mut_slice()[range.start as usize..range.end as usize];
                 slice.as_mut_ptr()
             }
             Some(raw) => {
                 let gl = &self.shared.context.lock();
                 unsafe { gl.bind_buffer(buffer.target, Some(raw)) };
-                let ptr = if let Some(ref map_read_allocation) = buffer.data {
-                    let mut guard = lock(map_read_allocation);
-                    let slice = guard.as_mut_slice();
+                let mut map_state = buffer.map_state.lock();
+                let ptr = if let Some(map_read_allocation) = map_state.data.as_mut() {
+                    let slice = map_read_allocation.as_mut_slice();
                     unsafe { self.shared.get_buffer_sub_data(gl, buffer.target, 0, slice) };
                     slice.as_mut_ptr()
                 } else {
-                    *lock(&buffer.offset_of_current_mapping) = range.start;
-                    unsafe {
-                        gl.map_buffer_range(
-                            buffer.target,
-                            range.start as i32,
-                            (range.end - range.start) as i32,
-                            buffer.map_flags,
-                        )
+                    map_state.offset_of_current_mapping = range.start;
+                    // glMapBufferRange throws an error if length is 0.
+                    // We want to allow mapping 0-sized buffer slices, so perform a workaround
+                    // if the range length is 0. The resulting pointer must never be dereferenced.
+                    let range_start: i32 = range
+                        .start
+                        .try_into()
+                        .expect("Buffer range invalid for GLES");
+                    let range_length: i32 = (range.end - range.start)
+                        .try_into()
+                        .expect("Buffer range invalid for GLES");
+                    if range_length != 0 {
+                        map_state.mapped = true;
+                        unsafe {
+                            gl.map_buffer_range(
+                                buffer.target,
+                                range_start,
+                                range_length,
+                                buffer.map_flags,
+                            )
+                        }
+                    } else {
+                        ptr::dangling_mut()
                     }
                 };
                 unsafe { gl.bind_buffer(buffer.target, None) };
@@ -716,13 +1272,16 @@ impl crate::Device for super::Device {
         })
     }
     unsafe fn unmap_buffer(&self, buffer: &super::Buffer) {
-        if let Some(raw) = buffer.raw {
-            if buffer.data.is_none() {
-                let gl = &self.shared.context.lock();
-                unsafe { gl.bind_buffer(buffer.target, Some(raw)) };
-                unsafe { gl.unmap_buffer(buffer.target) };
-                unsafe { gl.bind_buffer(buffer.target, None) };
-                *lock(&buffer.offset_of_current_mapping) = 0;
+        let gl = &self.shared.context.lock();
+        let mut map_state = buffer.map_state.lock();
+        if core::mem::replace(&mut map_state.mapped, false) {
+            if let Some(raw) = buffer.raw {
+                if map_state.data.is_none() {
+                    unsafe { gl.bind_buffer(buffer.target, Some(raw)) };
+                    unsafe { gl.unmap_buffer(buffer.target) };
+                    unsafe { gl.bind_buffer(buffer.target, None) };
+                    map_state.offset_of_current_mapping = 0;
+                }
             }
         }
     }
@@ -730,19 +1289,22 @@ impl crate::Device for super::Device {
     where
         I: Iterator<Item = crate::MemoryRange>,
     {
-        if let Some(raw) = buffer.raw {
-            if buffer.data.is_none() {
-                let gl = &self.shared.context.lock();
-                unsafe { gl.bind_buffer(buffer.target, Some(raw)) };
-                for range in ranges {
-                    let offset_of_current_mapping = *lock(&buffer.offset_of_current_mapping);
-                    unsafe {
-                        gl.flush_mapped_buffer_range(
-                            buffer.target,
-                            (range.start - offset_of_current_mapping) as i32,
-                            (range.end - range.start) as i32,
-                        )
-                    };
+        let gl = &self.shared.context.lock();
+        let map_state = buffer.map_state.lock();
+        if map_state.mapped {
+            if let Some(raw) = buffer.raw {
+                if map_state.data.is_none() {
+                    unsafe { gl.bind_buffer(buffer.target, Some(raw)) };
+                    for range in ranges {
+                        let offset_of_current_mapping = map_state.offset_of_current_mapping;
+                        unsafe {
+                            gl.flush_mapped_buffer_range(
+                                buffer.target,
+                                (range.start - offset_of_current_mapping) as i32,
+                                (range.end - range.start) as i32,
+                            )
+                        };
+                    }
                 }
             }
         }
@@ -758,8 +1320,10 @@ impl crate::Device for super::Device {
         let gl = &self.shared.context.lock();
 
         let render_usage = wgt::TextureUses::COLOR_TARGET
-            | wgt::TextureUses::DEPTH_STENCIL_WRITE
-            | wgt::TextureUses::DEPTH_STENCIL_READ
+            | wgt::TextureUses::DEPTH_WRITE
+            | wgt::TextureUses::DEPTH_READ
+            | wgt::TextureUses::STENCIL_WRITE
+            | wgt::TextureUses::STENCIL_READ
             | wgt::TextureUses::TRANSIENT;
         let format_desc = self.shared.describe_texture_format(desc.format);
 
@@ -1003,6 +1567,16 @@ impl crate::Device for super::Device {
                 #[cfg(native)]
                 super::TextureInner::ExternalNativeFramebuffer { .. } => {}
             }
+        } else {
+            // Externally owned: never delete the underlying GL object. On
+            // WebGL an imported handle (from `texture_from_webgl_handle`)
+            // additionally occupies a slot in glow's resource tracker;
+            // reclaim it via `unregister_external_texture`, which does *not*
+            // `gl.deleteTexture`, so the caller's handle survives.
+            #[cfg(webgl)]
+            if let super::TextureInner::Texture { raw, .. } = texture.inner {
+                self.shared.context.lock().unregister_external_texture(raw);
+            }
         }
 
         // For clarity, we explicitly drop the drop guard. Although this has no real semantic effect as the
@@ -1023,7 +1597,7 @@ impl crate::Device for super::Device {
     ) -> Result<super::TextureView, crate::DeviceError> {
         self.counters.texture_views.add(1);
         Ok(super::TextureView {
-            //TODO: use `conv::map_view_dimension(desc.dimension)`?
+            //TODO: use `super::Texture::target_for_view_dimension(desc.dimension)`?
             inner: texture.inner.clone(),
             aspects: crate::FormatAspects::new(texture.format, desc.range.aspect),
             mip_levels: desc.range.mip_range(texture.mip_level_count),
@@ -1089,10 +1663,10 @@ impl crate::Device for super::Device {
         // If clamp is not 1, we know anisotropy is supported up to 16x
         if desc.anisotropy_clamp != 1 {
             unsafe {
-                gl.sampler_parameter_i32(
+                gl.sampler_parameter_f32(
                     raw,
                     glow::TEXTURE_MAX_ANISOTROPY,
-                    desc.anisotropy_clamp as i32,
+                    f32::from(desc.anisotropy_clamp),
                 )
             };
         }
@@ -1293,10 +1867,7 @@ impl crate::Device for super::Device {
                     super::RawBinding::Buffer {
                         raw: bb.buffer.raw.unwrap(),
                         offset: bb.offset as i32,
-                        size: match bb.size {
-                            Some(s) => s.get() as i32,
-                            None => (bb.buffer.size - bb.offset) as i32,
-                        },
+                        size: bb.size.get() as i32,
                     }
                 }
                 wgt::BindingType::Sampler { .. } => {
@@ -1311,7 +1882,12 @@ impl crate::Device for super::Device {
                     }
                     let (raw, target) = view.inner.as_native();
 
-                    super::Texture::log_failing_target_heuristics(view_dimension, target);
+                    // GLES adapters should always have a valid binding view dimension specified,
+                    // validated at the core layer.
+                    debug_assert_eq!(
+                        target,
+                        super::Texture::target_for_view_dimension(view_dimension)
+                    );
 
                     super::RawBinding::Texture {
                         raw,
@@ -1366,9 +1942,11 @@ impl crate::Device for super::Device {
 
         Ok(super::ShaderModule {
             source: match shader {
-                crate::ShaderInput::Naga(naga) => naga,
+                crate::ShaderInput::Naga(naga) => super::ShaderModuleSource::Naga(naga),
                 // The backend doesn't yet expose this feature so it should be fine
-                crate::ShaderInput::Glsl { .. } => unimplemented!(),
+                crate::ShaderInput::Glsl { shader, .. } => super::ShaderModuleSource::Passthrough {
+                    source: shader.to_owned(),
+                },
                 crate::ShaderInput::SpirV(_)
                 | crate::ShaderInput::MetalLib { .. }
                 | crate::ShaderInput::Msl { .. }
@@ -1401,33 +1979,43 @@ impl crate::Device for super::Device {
             } => (vertex_stage, vertex_buffers),
             crate::VertexProcessor::Mesh { .. } => unreachable!(),
         };
-        let gl = &self.shared.context.lock();
         let mut shaders = ArrayVec::new();
         shaders.push((naga::ShaderStage::Vertex, vertex_stage));
         if let Some(ref fs) = desc.fragment_stage {
             shaders.push((naga::ShaderStage::Fragment, fs));
         }
         let inner = unsafe {
-            self.create_pipeline(gl, shaders, desc.layout, desc.label, desc.multiview_mask)
+            self.create_pipeline(
+                shaders,
+                desc.layout,
+                desc.label,
+                desc.multiview_mask,
+                desc.cache,
+            )
         }?;
 
         let (vertex_buffers, vertex_attributes) = {
             let mut buffers = Vec::new();
             let mut attributes = Vec::new();
             for (index, vb_layout) in vertex_buffers.iter().enumerate() {
-                buffers.push(super::VertexBufferDesc {
-                    step: vb_layout.step_mode,
-                    stride: vb_layout.array_stride as u32,
-                });
-                for vat in vb_layout.attributes.iter() {
-                    let format_desc = conv::describe_vertex_format(vat.format);
-                    attributes.push(super::AttributeDesc {
-                        location: vat.shader_location,
-                        offset: vat.offset as u32,
-                        buffer_index: index as u32,
-                        format_desc,
-                    });
-                }
+                let vb_desc = if let Some(vb_layout) = vb_layout {
+                    for vat in vb_layout.attributes.iter() {
+                        let format_desc = conv::describe_vertex_format(vat.format);
+                        attributes.push(super::AttributeDesc {
+                            location: vat.shader_location,
+                            offset: vat.offset as u32,
+                            buffer_index: index as u32,
+                            format_desc,
+                        });
+                    }
+                    Some(super::VertexBufferDesc {
+                        step: vb_layout.step_mode,
+                        stride: vb_layout.array_stride as u32,
+                    })
+                } else {
+                    None
+                };
+                buffers.push(vb_desc);
             }
             (buffers.into_boxed_slice(), attributes.into_boxed_slice())
         };
@@ -1471,19 +2059,7 @@ impl crate::Device for super::Device {
     }
 
     unsafe fn destroy_render_pipeline(&self, pipeline: super::RenderPipeline) {
-        // If the pipeline only has 2 strong references remaining, they're `pipeline` and `program_cache`
-        // This is safe to assume as long as:
-        // - `RenderPipeline` can't be cloned
-        // - The only place that we can get a new reference is during `program_cache.lock()`
-        if Arc::strong_count(&pipeline.inner) == 2 {
-            let gl = &self.shared.context.lock();
-            let mut program_cache = self.shared.program_cache.lock();
-            program_cache.retain(|_, v| match *v {
-                Ok(ref p) => p.program != pipeline.inner.program,
-                Err(_) => false,
-            });
-            unsafe { gl.delete_program(pipeline.inner.program) };
-        }
+        unsafe { self.release_program(pipeline.inner) };
 
         self.counters.render_pipelines.sub(1);
     }
@@ -1496,10 +2072,10 @@ impl crate::Device for super::Device {
             super::PipelineCache,
         >,
     ) -> Result<super::ComputePipeline, crate::PipelineError> {
-        let gl = &self.shared.context.lock();
         let mut shaders = ArrayVec::new();
         shaders.push((naga::ShaderStage::Compute, &desc.stage));
-        let inner = unsafe { self.create_pipeline(gl, shaders, desc.layout, desc.label, None) }?;
+        let inner =
+            unsafe { self.create_pipeline(shaders, desc.layout, desc.label, None, desc.cache) }?;
 
         self.counters.compute_pipelines.add(1);
 
@@ -1507,34 +2083,54 @@ impl crate::Device for super::Device {
     }
 
     unsafe fn destroy_compute_pipeline(&self, pipeline: super::ComputePipeline) {
-        // If the pipeline only has 2 strong references remaining, they're `pipeline` and `program_cache``
-        // This is safe to assume as long as:
-        // - `ComputePipeline` can't be cloned
-        // - The only place that we can get a new reference is during `program_cache.lock()`
-        if Arc::strong_count(&pipeline.inner) == 2 {
-            let gl = &self.shared.context.lock();
-            let mut program_cache = self.shared.program_cache.lock();
-            program_cache.retain(|_, v| match *v {
-                Ok(ref p) => p.program != pipeline.inner.program,
-                Err(_) => false,
-            });
-            unsafe { gl.delete_program(pipeline.inner.program) };
-        }
+        unsafe { self.release_program(pipeline.inner) };
 
         self.counters.compute_pipelines.sub(1);
     }
 
+    unsafe fn create_ray_tracing_pipeline(
+        &self,
+        _desc: &crate::RayTracingPipelineDescriptor<
+            super::PipelineLayout,
+            super::ShaderModule,
+            super::PipelineCache,
+        >,
+    ) -> Result<super::RayTracingPipeline, crate::PipelineError> {
+        unimplemented!("Ray tracing is unsupported on GL")
+    }
+
+    unsafe fn destroy_ray_tracing_pipeline(&self, _pipeline: super::RayTracingPipeline) {
+        unimplemented!("Ray tracing is unsupported on GL")
+    }
+
+    unsafe fn get_raytracing_pipeline_group_data(
+        &self,
+        _pipeline: &super::RayTracingPipeline,
+        _groups: core::ops::Range<u32>,
+    ) -> Result<Vec<u8>, crate::DeviceError> {
+        unimplemented!("Ray tracing is unsupported on GL")
+    }
+
     unsafe fn create_pipeline_cache(
         &self,
-        _: &crate::PipelineCacheDescriptor<'_>,
+        desc: &crate::PipelineCacheDescriptor<'_>,
     ) -> Result<super::PipelineCache, crate::PipelineCacheError> {
-        // Even though the cache doesn't do anything, we still return something here
-        // as the least bad option
-        Ok(super::PipelineCache)
+        // Without program binaries the cache holds nothing, which is still the least bad option.
+        Ok(desc
+            .data
+            .map(super::PipelineCache::from_data)
+            .unwrap_or_default())
+    }
+    fn pipeline_cache_validation_key(&self) -> Option<[u8; 16]> {
+        self.shared.pipeline_cache_key
     }
     unsafe fn destroy_pipeline_cache(&self, _: super::PipelineCache) {}
+    unsafe fn pipeline_cache_get_data(&self, cache: &super::PipelineCache) -> Option<Vec<u8>> {
+        self.shared.pipeline_cache_key?;
+        Some(cache.to_data())
+    }
 
-    #[cfg_attr(target_arch = "wasm32", allow(unused))]
+    #[cfg_attr(target_family = "wasm", allow(unused))]
     unsafe fn create_query_set(
         &self,
         desc: &wgt::QuerySetDescriptor<crate::Label>,
@@ -1590,7 +2186,7 @@ impl crate::Device for super::Device {
         &self,
         fence: &super::Fence,
     ) -> Result<crate::FenceValue, crate::DeviceError> {
-        #[cfg_attr(target_arch = "wasm32", allow(clippy::needless_borrow))]
+        #[cfg_attr(target_family = "wasm", allow(clippy::needless_borrow))]
         Ok(fence.get_latest(&self.shared.context.lock()))
     }
     unsafe fn wait(
@@ -1658,7 +2254,7 @@ impl crate::Device for super::Device {
     ) {
     }
 
-    fn tlas_instance_to_bytes(&self, _instance: TlasInstance) -> Vec<u8> {
+    fn tlas_instance_to_bytes(&self, _instance: TlasInstance, _to_extend: &mut Vec<u8>) {
         unimplemented!()
     }
 

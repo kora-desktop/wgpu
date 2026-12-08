@@ -3,14 +3,14 @@ use std::{borrow::Cow, num::NonZeroU32};
 use wgpu::util::DeviceExt;
 use wgpu::*;
 use wgpu_test::{
-    gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters, TestingContext,
+    apply, gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters, TestingContext,
 };
 
 pub fn all_tests(tests: &mut Vec<GpuTestInitializer>) {
     tests.push(BINDING_ARRAY_TLAS);
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static BINDING_ARRAY_TLAS: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -39,6 +39,7 @@ async fn binding_array_tlas(ctx: TestingContext) {
     // Creating a `ray_query` and initializing it against element 0 forces the binding to be used.
     let shader = r#"
         enable wgpu_ray_query;
+        enable wgpu_binding_array;
 
         @group(0) @binding(0)
         var tlas_array: binding_array<acceleration_structure>;
@@ -125,18 +126,8 @@ async fn binding_array_tlas(ctx: TestingContext) {
     // Put a single instance into each TLAS. Both reference the same BLAS.
     //
     // NOTE: This indexing API is how TLAS instances are populated in the examples.
-    tlas_a[0] = Some(wgpu::TlasInstance::new(
-        &blas,
-        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
-        0,
-        0xff,
-    ));
-    tlas_b[0] = Some(wgpu::TlasInstance::new(
-        &blas,
-        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
-        0,
-        0xff,
-    ));
+    tlas_a[0] = Some(wgpu::TlasInstance::from_blas_untransformed(&blas));
+    tlas_b[0] = Some(wgpu::TlasInstance::from_blas_untransformed(&blas));
 
     // Build BLAS and TLASes.
     let mut encoder = ctx

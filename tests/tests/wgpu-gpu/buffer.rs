@@ -1,95 +1,120 @@
 use wgpu_test::{
-    gpu_test, FailureCase, GpuTestConfiguration, GpuTestInitializer, TestParameters, TestingContext,
+    apply, gpu_test, FailureCase, GpuTestConfiguration, GpuTestInitializer, TestParameters,
+    TestingContext,
 };
 
 pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
     vec.extend([
-        EMPTY_BUFFER,
+        EMPTY_BUFFER_READ,
+        EMPTY_BUFFER_READ_WRITE,
         MAP_OFFSET,
+        MAP_WITHOUT_SUBMIT,
         MINIMUM_BUFFER_BINDING_SIZE_LAYOUT,
         MINIMUM_BUFFER_BINDING_SIZE_DISPATCH,
         CLEAR_OFFSET_OUTSIDE_RESOURCE_BOUNDS,
         CLEAR_OFFSET_PLUS_SIZE_OUTSIDE_U64_BOUNDS,
+        DEVICE_DESTROY_WHILE_WRITING_MAPPED_BUFFER,
+        DEVICE_DESTROY_WHILE_READING_MAPPED_BUFFER,
+        BUFFER_DESTROY_WHILE_READING_MAPPED_BUFFER,
+        BUFFER_DESTROY_WHILE_WRITING_MAPPED_BUFFER,
     ]);
 }
 
-async fn test_empty_buffer_range(ctx: &TestingContext, buffer_size: u64, label: &str) {
-    let r = wgpu::BufferUsages::MAP_READ;
-    let rw = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE;
-    for usage in [r, rw] {
-        let b0 = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: buffer_size,
-            usage,
-            mapped_at_creation: false,
-        });
+async fn test_empty_buffer_range_with_usage(
+    ctx: &TestingContext,
+    buffer_size: u64,
+    label: &str,
+    usage: wgpu::BufferUsages,
+) {
+    let b0 = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: buffer_size,
+        usage,
+        mapped_at_creation: false,
+    });
 
+    b0.slice(0..0)
+        .map_async(wgpu::MapMode::Read, Result::unwrap);
+
+    ctx.async_poll(wgpu::PollType::wait_indefinitely())
+        .await
+        .unwrap();
+
+    {
+        let view = b0.slice(0..0).get_mapped_range().unwrap();
+        assert!(view.is_empty());
+    }
+
+    b0.unmap();
+
+    // Map and unmap right away.
+    b0.slice(0..0).map_async(wgpu::MapMode::Read, move |_| {});
+    b0.unmap();
+
+    // Map multiple times before unmapping.
+    b0.slice(0..0).map_async(wgpu::MapMode::Read, move |_| {});
+    b0.slice(0..0)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            assert!(result.is_err());
+        });
+    b0.slice(0..0)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            assert!(result.is_err());
+        });
+    b0.slice(0..0)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            assert!(result.is_err());
+        });
+    b0.unmap();
+
+    // Ensure mapping errors didn't break it permanently.
+    b0.slice(0..0)
+        .map_async(wgpu::MapMode::Read, Result::unwrap);
+
+    ctx.async_poll(wgpu::PollType::wait_indefinitely())
+        .await
+        .unwrap();
+
+    {
+        let view = b0.slice(0..0).get_mapped_range().unwrap();
+        assert!(view.is_empty());
+    }
+
+    b0.unmap();
+
+    // Write mode.
+    if usage.contains(wgpu::BufferUsages::MAP_WRITE) {
         b0.slice(0..0)
-            .map_async(wgpu::MapMode::Read, Result::unwrap);
+            .map_async(wgpu::MapMode::Write, Result::unwrap);
 
         ctx.async_poll(wgpu::PollType::wait_indefinitely())
             .await
             .unwrap();
 
         {
-            let view = b0.slice(0..0).get_mapped_range();
+            let view = b0.slice(0..0).get_mapped_range_mut().unwrap();
             assert!(view.is_empty());
         }
 
         b0.unmap();
 
         // Map and unmap right away.
-        b0.slice(0..0).map_async(wgpu::MapMode::Read, move |_| {});
+        b0.slice(0..0)
+            .map_async(wgpu::MapMode::Write, Result::unwrap);
         b0.unmap();
-
-        // Map multiple times before unmapping.
-        b0.slice(0..0).map_async(wgpu::MapMode::Read, move |_| {});
-        b0.slice(0..0)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                assert!(result.is_err());
-            });
-        b0.slice(0..0)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                assert!(result.is_err());
-            });
-        b0.slice(0..0)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                assert!(result.is_err());
-            });
-        b0.unmap();
-
-        // Write mode.
-        if usage == rw {
-            b0.slice(0..0)
-                .map_async(wgpu::MapMode::Write, Result::unwrap);
-
-            ctx.async_poll(wgpu::PollType::wait_indefinitely())
-                .await
-                .unwrap();
-
-            //{
-            //    let view = b0.slice(0..0).get_mapped_range_mut();
-            //    assert!(view.is_empty());
-            //}
-
-            b0.unmap();
-
-            // Map and unmap right away.
-            b0.slice(0..0).map_async(wgpu::MapMode::Write, move |_| {});
-            b0.unmap();
-        }
     }
 
+    // Test buffer mapped at creation.
     let b1 = ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: buffer_size,
-        usage: rw,
+        usage,
         mapped_at_creation: true,
     });
 
-    {
-        let view = b1.slice(0..0).get_mapped_range_mut();
-        assert_eq!(view.len(), 0);
+    if usage.contains(wgpu::BufferUsages::MAP_WRITE) {
+        let view = b1.slice(0..0).get_mapped_range_mut().unwrap();
+        assert!(view.is_empty());
     }
 
     b1.unmap();
@@ -99,19 +124,29 @@ async fn test_empty_buffer_range(ctx: &TestingContext, buffer_size: u64, label: 
         .unwrap();
 }
 
-#[gpu_test]
-static EMPTY_BUFFER: GpuTestConfiguration = GpuTestConfiguration::new()
+#[apply(gpu_test!)]
+static EMPTY_BUFFER_READ: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(TestParameters::default().enable_noop())
+    .run_async(|ctx| async move {
+        let usage = wgpu::BufferUsages::MAP_READ;
+        test_empty_buffer_range_with_usage(&ctx, 2048, "regular buffer", usage).await;
+        test_empty_buffer_range_with_usage(&ctx, 0, "zero-sized buffer", usage).await;
+    });
+
+#[apply(gpu_test!)]
+static EMPTY_BUFFER_READ_WRITE: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
             .expect_fail(FailureCase::always())
             .enable_noop(),
     )
     .run_async(|ctx| async move {
-        test_empty_buffer_range(&ctx, 2048, "regular buffer").await;
-        test_empty_buffer_range(&ctx, 0, "zero-sized buffer").await;
+        let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE;
+        test_empty_buffer_range_with_usage(&ctx, 2048, "regular buffer", usage).await;
+        test_empty_buffer_range_with_usage(&ctx, 0, "zero-sized buffer", usage).await;
     });
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static MAP_OFFSET: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().enable_noop())
     .run_async(|ctx| async move {
@@ -147,7 +182,7 @@ static MAP_OFFSET: GpuTestConfiguration = GpuTestConfiguration::new()
 
         {
             let slice = write_buf.slice(32..48);
-            let mut view = slice.get_mapped_range_mut();
+            let mut view = slice.get_mapped_range_mut().unwrap();
             for byte in view.slice(..) {
                 byte.write(2);
             }
@@ -172,7 +207,7 @@ static MAP_OFFSET: GpuTestConfiguration = GpuTestConfiguration::new()
             .unwrap();
 
         let slice = read_buf.slice(..);
-        let view = slice.get_mapped_range();
+        let view = slice.get_mapped_range().unwrap();
         for byte in &view[0..32] {
             assert_eq!(*byte, 0);
         }
@@ -184,6 +219,48 @@ static MAP_OFFSET: GpuTestConfiguration = GpuTestConfiguration::new()
         }
     });
 
+/// Mapping a buffer should see data previously written to the buffer, even if there was no
+/// intervening submit.
+///
+/// Regression test for [#5173](https://github.com/gfx-rs/wgpu/issues/5173).
+#[apply(gpu_test!)]
+static MAP_WITHOUT_SUBMIT: GpuTestConfiguration =
+    GpuTestConfiguration::new().run_async(|ctx| async move {
+        let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 12,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+
+        {
+            let data = (0..12).map(|i| (i % 255) as u8).collect::<Vec<u8>>();
+            let mut mapped = buffer.slice(0..12).get_mapped_range_mut().unwrap();
+            assert!(mapped.len() == 12);
+            mapped.copy_from_slice(&data);
+        }
+
+        buffer.unmap();
+
+        buffer
+            .slice(0..12)
+            .map_async(wgpu::MapMode::Read, Result::unwrap);
+
+        ctx.async_poll(wgpu::PollType::wait_indefinitely())
+            .await
+            .unwrap();
+
+        {
+            let mapped = buffer.slice(0..12).get_mapped_range().unwrap();
+            assert!(mapped.len() == 12);
+            for (i, elt) in mapped.iter().enumerate() {
+                assert_eq!(*elt, (i % 255) as u8);
+            }
+        }
+
+        buffer.unmap();
+    });
+
 /// The WebGPU algorithm [validating shader binding][vsb] requires
 /// implementations to check that buffer bindings are large enough to
 /// hold the WGSL `storage` or `uniform` variables they're bound to.
@@ -191,7 +268,7 @@ static MAP_OFFSET: GpuTestConfiguration = GpuTestConfiguration::new()
 /// This test tries to build a pipeline from a shader module with a
 /// 32-byte variable and a bindgroup layout with a min_binding_size of
 /// 16 for that variable's group/index. Pipeline creation should fail.
-#[gpu_test]
+#[apply(gpu_test!)]
 static MINIMUM_BUFFER_BINDING_SIZE_LAYOUT: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().test_features_limits().enable_noop())
     .run_sync(|ctx| {
@@ -261,7 +338,7 @@ static MINIMUM_BUFFER_BINDING_SIZE_LAYOUT: GpuTestConfiguration = GpuTestConfigu
 /// variable with a bindgroup layout with a min_binding_size of zero
 /// (meaning, "validate at dispatch recording time") and a 16-byte
 /// binding. Command recording should fail.
-#[gpu_test]
+#[apply(gpu_test!)]
 static MINIMUM_BUFFER_BINDING_SIZE_DISPATCH: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().test_features_limits().enable_noop())
     .run_sync(|ctx| {
@@ -358,7 +435,7 @@ static MINIMUM_BUFFER_BINDING_SIZE_DISPATCH: GpuTestConfiguration = GpuTestConfi
         );
     });
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static CLEAR_OFFSET_OUTSIDE_RESOURCE_BOUNDS: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().enable_noop())
     .run_sync(|ctx| {
@@ -383,7 +460,7 @@ static CLEAR_OFFSET_OUTSIDE_RESOURCE_BOUNDS: GpuTestConfiguration = GpuTestConfi
         );
     });
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static CLEAR_OFFSET_PLUS_SIZE_OUTSIDE_U64_BOUNDS: GpuTestConfiguration =
     GpuTestConfiguration::new()
         .parameters(TestParameters::default().enable_noop())
@@ -413,4 +490,244 @@ static CLEAR_OFFSET_PLUS_SIZE_OUTSIDE_U64_BOUNDS: GpuTestConfiguration =
                     "but these added together exceed `u64::MAX`"
                 )),
             );
+        });
+
+#[apply(gpu_test!)]
+static DEVICE_DESTROY_WHILE_WRITING_MAPPED_BUFFER: GpuTestConfiguration =
+    GpuTestConfiguration::new()
+        .parameters(TestParameters::default().enable_noop())
+        .run_sync(|_ctx| {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let ctx = _ctx;
+                let buffer_size: u64 = 64 * 1024 * 1024; // 1MiB
+
+                let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("big buffer"),
+                    size: buffer_size,
+                    usage: wgpu::BufferUsages::MAP_WRITE,
+                    mapped_at_creation: false,
+                });
+
+                buffer
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Write, Result::unwrap);
+
+                ctx.device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+
+                let mut view = buffer.slice(..).get_mapped_range_mut().unwrap();
+
+                use std::sync::atomic::{AtomicBool, Ordering};
+
+                let writing_started = &AtomicBool::new(false);
+                let done = &AtomicBool::new(false);
+                std::thread::scope(|s| {
+                    s.spawn(move || {
+                        while !writing_started.load(Ordering::Acquire) {
+                            std::hint::spin_loop();
+                        }
+
+                        let wgc_device = ctx.device.as_core().unwrap();
+                        wgc_device.destroy();
+
+                        while !done.load(Ordering::Relaxed) {
+                            let _ = ctx.device.poll(wgpu::PollType::Poll);
+                        }
+                    });
+
+                    s.spawn(move || {
+                        let data = vec![0x55u8; buffer_size as usize];
+                        writing_started.store(true, Ordering::Release);
+
+                        for _ in 0..20 {
+                            view.copy_from_slice(&data);
+                            std::thread::yield_now();
+                        }
+
+                        done.store(true, Ordering::Relaxed);
+                    });
+                });
+            }
+        });
+
+#[apply(gpu_test!)]
+static DEVICE_DESTROY_WHILE_READING_MAPPED_BUFFER: GpuTestConfiguration =
+    GpuTestConfiguration::new()
+        .parameters(TestParameters::default().enable_noop())
+        .run_sync(|_ctx| {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let ctx = _ctx;
+                let buffer_size: u64 = 64 * 1024 * 1024; // 1MiB
+
+                let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("big buffer"),
+                    size: buffer_size,
+                    usage: wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+
+                buffer
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, Result::unwrap);
+
+                ctx.device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+
+                let view = buffer.slice(..).get_mapped_range().unwrap();
+
+                use std::sync::atomic::{AtomicBool, Ordering};
+
+                let writing_started = &AtomicBool::new(false);
+                let done = &AtomicBool::new(false);
+                std::thread::scope(|s| {
+                    s.spawn(move || {
+                        while !writing_started.load(Ordering::Acquire) {
+                            std::hint::spin_loop();
+                        }
+
+                        let wgc_device = ctx.device.as_core().unwrap();
+                        wgc_device.destroy();
+
+                        while !done.load(Ordering::Relaxed) {
+                            let _ = ctx.device.poll(wgpu::PollType::Poll);
+                        }
+                    });
+
+                    s.spawn(move || {
+                        let mut data = vec![0u8; buffer_size as usize];
+                        writing_started.store(true, Ordering::Release);
+
+                        for _ in 0..20 {
+                            data.copy_from_slice(&view);
+                            std::thread::yield_now();
+                        }
+
+                        done.store(true, Ordering::Relaxed);
+                    });
+                });
+            }
+        });
+
+#[apply(gpu_test!)]
+static BUFFER_DESTROY_WHILE_WRITING_MAPPED_BUFFER: GpuTestConfiguration =
+    GpuTestConfiguration::new()
+        .parameters(TestParameters::default().enable_noop())
+        .run_sync(|_ctx| {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let ctx = _ctx;
+                let buffer_size: u64 = 64 * 1024 * 1024; // 1MiB
+
+                let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("big buffer"),
+                    size: buffer_size,
+                    usage: wgpu::BufferUsages::MAP_WRITE,
+                    mapped_at_creation: false,
+                });
+
+                buffer
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Write, Result::unwrap);
+
+                ctx.device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+
+                let mut view = buffer.slice(..).get_mapped_range_mut().unwrap();
+
+                use std::sync::atomic::{AtomicBool, Ordering};
+
+                let writing_started = &AtomicBool::new(false);
+                let done = &AtomicBool::new(false);
+                std::thread::scope(|s| {
+                    s.spawn(move || {
+                        while !writing_started.load(Ordering::Acquire) {
+                            std::hint::spin_loop();
+                        }
+
+                        let wgc_buffer = unsafe { buffer.as_core() }.unwrap();
+                        wgc_buffer.destroy(); // should call wgc's destroy
+
+                        while !done.load(Ordering::Relaxed) {
+                            let _ = ctx.device.poll(wgpu::PollType::Poll);
+                        }
+                    });
+
+                    s.spawn(move || {
+                        let data = vec![0x55u8; buffer_size as usize];
+                        writing_started.store(true, Ordering::Release);
+
+                        for _ in 0..20 {
+                            view.copy_from_slice(&data);
+                            std::thread::yield_now();
+                        }
+
+                        done.store(true, Ordering::Relaxed);
+                    });
+                });
+            }
+        });
+
+#[apply(gpu_test!)]
+static BUFFER_DESTROY_WHILE_READING_MAPPED_BUFFER: GpuTestConfiguration =
+    GpuTestConfiguration::new()
+        .parameters(TestParameters::default().enable_noop())
+        .run_sync(|_ctx| {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let ctx = _ctx;
+                let buffer_size: u64 = 64 * 1024 * 1024; // 1MiB
+
+                let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("big buffer"),
+                    size: buffer_size,
+                    usage: wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+
+                buffer
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, Result::unwrap);
+
+                ctx.device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+
+                let view = buffer.slice(..).get_mapped_range().unwrap();
+
+                use std::sync::atomic::{AtomicBool, Ordering};
+
+                let writing_started = &AtomicBool::new(false);
+                let done = &AtomicBool::new(false);
+                std::thread::scope(|s| {
+                    s.spawn(move || {
+                        while !writing_started.load(Ordering::Acquire) {
+                            std::hint::spin_loop();
+                        }
+
+                        let wgc_buffer = unsafe { buffer.as_core() }.unwrap();
+                        wgc_buffer.destroy();
+
+                        while !done.load(Ordering::Relaxed) {
+                            let _ = ctx.device.poll(wgpu::PollType::Poll);
+                        }
+                    });
+
+                    s.spawn(move || {
+                        let mut data = vec![0u8; buffer_size as usize];
+                        writing_started.store(true, Ordering::Release);
+
+                        for _ in 0..20 {
+                            data.copy_from_slice(&view);
+                            std::thread::yield_now();
+                        }
+
+                        done.store(true, Ordering::Relaxed);
+                    });
+                });
+            }
         });

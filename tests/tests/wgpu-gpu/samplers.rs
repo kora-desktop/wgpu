@@ -3,7 +3,7 @@
 //! Do some tests to ensure things are working correctly and nothing gets mad.
 
 use wgpu_test::{
-    did_oom, gpu_test, valid, GpuTestConfiguration, GpuTestInitializer, TestParameters,
+    apply, did_oom, gpu_test, valid, GpuTestConfiguration, GpuTestInitializer, TestParameters,
     TestingContext,
 };
 
@@ -11,6 +11,7 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
     vec.extend([
         SAMPLER_DEDUPLICATION,
         SAMPLER_CREATION_FAILURE,
+        SAMPLER_ANISOTROPY,
         SAMPLER_SINGLE_BIND_GROUP,
         SAMPLER_MULTI_BIND_GROUP,
     ]);
@@ -20,7 +21,7 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
 // on some devices.
 const PROBABLY_PROBLEMATIC_SAMPLER_COUNT: u32 = 8 * 1024;
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static SAMPLER_DEDUPLICATION: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().enable_noop())
     .run_sync(sampler_deduplication);
@@ -71,7 +72,7 @@ fn sampler_deduplication(ctx: TestingContext) {
     drop(samplers);
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static SAMPLER_CREATION_FAILURE: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().enable_noop())
     .run_sync(sampler_creation_failure);
@@ -143,6 +144,30 @@ fn sampler_creation_failure(ctx: TestingContext) {
     }
 }
 
+#[apply(gpu_test!)]
+static SAMPLER_ANISOTROPY: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(
+        TestParameters::default()
+            .downlevel_flags(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING)
+            .enable_noop(),
+    )
+    .run_sync(sampler_anisotropy);
+
+fn sampler_anisotropy(ctx: TestingContext) {
+    for anisotropy_clamp in [2, 4, 8, 16] {
+        valid(&ctx.device, || {
+            ctx.device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("anisotropic sampler"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                anisotropy_clamp,
+                ..Default::default()
+            })
+        });
+    }
+}
+
 const SINGLE_GROUP_BINDINGS: &str = r#"
 @group(0) @binding(0) var texture: texture_2d<f32>;
 @group(0) @binding(1) var sampler0: sampler;
@@ -178,7 +203,7 @@ enum GroupType {
     Multi,
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static SAMPLER_SINGLE_BIND_GROUP: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -188,7 +213,7 @@ static SAMPLER_SINGLE_BIND_GROUP: GpuTestConfiguration = GpuTestConfiguration::n
     )
     .run_sync(|ctx| sampler_bind_group(ctx, GroupType::Single));
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static SAMPLER_MULTI_BIND_GROUP: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -351,6 +376,7 @@ fn sampler_bind_group(ctx: TestingContext, group_type: GroupType) {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
 
     let input_image_view = input_image.create_view(&wgpu::TextureViewDescriptor::default());
@@ -545,7 +571,7 @@ fn sampler_bind_group(ctx: TestingContext, group_type: GroupType) {
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
 
-    let buffer_data = buffer_slice.get_mapped_range();
+    let buffer_data = buffer_slice.get_mapped_range().unwrap();
 
     let f32_buffer: &[f32] = bytemuck::cast_slice(&buffer_data);
 

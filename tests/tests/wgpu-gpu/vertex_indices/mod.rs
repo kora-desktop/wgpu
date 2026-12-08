@@ -9,7 +9,9 @@ use itertools::Itertools;
 use strum::IntoEnumIterator;
 use wgpu::util::{BufferInitDescriptor, DeviceExt, RenderEncoder};
 use wgpu::RenderBundleDescriptor;
-use wgpu_test::{gpu_test, GpuTestConfiguration, TestParameters, TestingContext};
+use wgpu_test::{
+    apply, gpu_test, FailureCase, GpuTestConfiguration, TestParameters, TestingContext,
+};
 
 pub fn all_tests(vec: &mut Vec<wgpu_test::GpuTestInitializer>) {
     vec.push(VERTEX_INDICES);
@@ -266,16 +268,16 @@ async fn vertex_index_common(ctx: TestingContext) {
 
     pipeline_desc.vertex.entry_point = Some("vs_main_buffers");
     pipeline_desc.vertex.buffers = &[
-        wgpu::VertexBufferLayout {
+        Some(wgpu::VertexBufferLayout {
             array_stride: 4,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![0 => Uint32],
-        },
-        wgpu::VertexBufferLayout {
+        }),
+        Some(wgpu::VertexBufferLayout {
             array_stride: 4,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![1 => Uint32],
-        },
+        }),
     ];
     let buffer_pipeline = ctx.device.create_render_pipeline(&pipeline_desc);
 
@@ -296,6 +298,7 @@ async fn vertex_index_common(ctx: TestingContext) {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             &[0, 0, 0, 1],
@@ -391,8 +394,8 @@ async fn vertex_index_common(ctx: TestingContext) {
                 .map(|r| r as &mut dyn RenderEncoder)
                 .unwrap_or(&mut rpass);
 
-            render_encoder.set_vertex_buffer(0, identity_buffer.slice(..));
-            render_encoder.set_vertex_buffer(1, identity_buffer.slice(..));
+            render_encoder.set_vertex_buffer(0, Some(identity_buffer.slice(..)));
+            render_encoder.set_vertex_buffer(1, Some(identity_buffer.slice(..)));
             render_encoder.set_index_buffer(identity_buffer.slice(..), wgpu::IndexFormat::Uint32);
             render_encoder.set_pipeline(pipeline);
             render_encoder.set_bind_group(0, Some(&bg), &[]);
@@ -450,7 +453,7 @@ async fn vertex_index_common(ctx: TestingContext) {
         ctx.async_poll(wgpu::PollType::wait_indefinitely())
             .await
             .unwrap();
-        let data: Vec<u32> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+        let data: Vec<u32> = bytemuck::cast_slice(&slice.get_mapped_range().unwrap()).to_vec();
 
         let case_name = format!(
             "Case {:?} getting indices from {:?} using {:?} draw calls, encoded with a {:?}",
@@ -467,12 +470,14 @@ async fn vertex_index_common(ctx: TestingContext) {
     assert!(!failed);
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static VERTEX_INDICES: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
             .test_features_limits()
             .features(wgpu::Features::VERTEX_WRITABLE_STORAGE)
-            .features(wgpu::Features::INDIRECT_FIRST_INSTANCE),
+            .features(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+            // https://github.com/gfx-rs/wgpu/issues/9187
+            .expect_fail(FailureCase::kosmic_krisp().panic("assertion failed: !failed")),
     )
     .run_async(vertex_index_common);

@@ -21,6 +21,10 @@ pub struct TestParameters {
 
     pub required_instance_flags: InstanceFlags,
 
+    /// Instance flags that must be cleared for this test, even if they would
+    /// otherwise be set by the harness defaults or the environment.
+    pub forbidden_instance_flags: InstanceFlags,
+
     /// On Dx12, specifically test against the Fxc compiler.
     ///
     /// For testing workarounds to Fxc bugs.
@@ -31,6 +35,10 @@ pub struct TestParameters {
 
     /// Conditions under which this test should be run, but is expected to fail.
     pub failures: Vec<FailureCase>,
+
+    /// For certain features (ray tracing), metal shader validation is completely
+    /// broken
+    pub disable_mtl_shader_validation: bool,
 }
 
 impl Default for TestParameters {
@@ -40,11 +48,13 @@ impl Default for TestParameters {
             required_downlevel_caps: LOWEST_DOWNLEVEL_PROPERTIES,
             required_limits: Limits::downlevel_webgl2_defaults(),
             required_instance_flags: InstanceFlags::empty(),
+            forbidden_instance_flags: InstanceFlags::empty(),
             force_fxc: false,
             // By default we skip the noop backend, and enable it if the test
             // parameters ask us to remove it.
             skips: vec![FailureCase::backend(wgpu::Backends::NOOP)],
             failures: Vec::new(),
+            disable_mtl_shader_validation: false,
         }
     }
 }
@@ -80,6 +90,13 @@ impl TestParameters {
         self
     }
 
+    /// Removes instance flags that are incompatible with the current test,
+    /// overriding the harness defaults and the environment.
+    pub fn remove_instance_flags(mut self, instance_flags: InstanceFlags) -> Self {
+        self.forbidden_instance_flags |= instance_flags;
+        self
+    }
+
     pub fn force_fxc(mut self, force_fxc: bool) -> Self {
         self.force_fxc = force_fxc;
         self
@@ -104,6 +121,15 @@ impl TestParameters {
     pub fn enable_noop(mut self) -> Self {
         self.skips
             .retain(|case| *case != FailureCase::backend(wgpu::Backends::NOOP));
+        self
+    }
+
+    /// Disable metal shader validation.
+    ///
+    /// Metal shader validation can cause features (ray tracing specifically)
+    /// to break. This disables it so it can be tested.
+    pub fn disable_mtl_shader_validation(mut self) -> Self {
+        self.disable_mtl_shader_validation = true;
         self
     }
 }

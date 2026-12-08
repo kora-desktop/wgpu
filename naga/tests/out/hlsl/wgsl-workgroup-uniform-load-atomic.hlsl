@@ -12,8 +12,17 @@ void test_atomic_workgroup_uniform_load(uint3 workgroup_id : SV_GroupID, uint3 l
 {
     if (local_invocation_index == 0) {
         wg_scalar = (uint)0;
+    }
+    if (local_invocation_index == 0) {
         wg_signed = (int)0;
-        wg_struct = (AtomicStruct)0;
+    }
+    if (local_invocation_index == 0) {
+        wg_struct.atomic_scalar = (uint)0;
+    }
+    [loop]
+    for (uint zero_flat_index = local_invocation_index; zero_flat_index < 2u; zero_flat_index += 64u) {
+        uint zero_index = zero_flat_index;
+        wg_struct.atomic_arr[zero_index] = (int)0;
     }
     GroupMemoryBarrierWithGroupSync();
     bool local = (bool)0;
@@ -23,7 +32,7 @@ void test_atomic_workgroup_uniform_load(uint3 workgroup_id : SV_GroupID, uint3 l
     uint active_tile_index = (workgroup_id.x + (workgroup_id.y * 32768u));
     uint _e11; InterlockedOr(wg_scalar, uint((active_tile_index >= 64u)), _e11);
     int _e14; InterlockedAdd(wg_signed, int(1), _e14);
-    wg_struct.atomic_scalar = 1u;
+    { uint dummy = 0; InterlockedExchange(wg_struct.atomic_scalar, 1u, dummy); }
     int _e22; InterlockedAdd(wg_struct.atomic_arr[0], int(1), _e22);
     GroupMemoryBarrierWithGroupSync();
     GroupMemoryBarrierWithGroupSync();

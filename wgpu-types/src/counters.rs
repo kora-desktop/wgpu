@@ -103,8 +103,8 @@ impl fmt::Debug for InternalCounter {
 }
 
 /// `wgpu-hal`'s part of [`InternalCounters`].
-#[allow(missing_docs)]
-#[derive(Clone, Default)]
+#[expect(missing_docs, reason = "fields are named after the objects they count")]
+#[derive(Clone, Debug, Default)]
 pub struct HalCounters {
     // API objects
     pub buffers: InternalCounter,
@@ -114,6 +114,7 @@ pub struct HalCounters {
     pub bind_group_layouts: InternalCounter,
     pub render_pipelines: InternalCounter,
     pub compute_pipelines: InternalCounter,
+    pub ray_tracing_pipelines: InternalCounter,
     pub pipeline_layouts: InternalCounter,
     pub samplers: InternalCounter,
     pub command_encoders: InternalCounter,
@@ -128,12 +129,16 @@ pub struct HalCounters {
     pub texture_memory: InternalCounter,
     /// Amount of allocated gpu memory attributed to acceleration structures, in bytes.
     pub acceleration_structure_memory: InternalCounter,
+    /// Amount of gpu memory held in indirect command buffers that the backend
+    /// creates to run multi-draws on the GPU, in bytes. Only the Metal backend
+    /// creates them.
+    pub indirect_command_buffer_memory: InternalCounter,
     /// Number of gpu memory allocations.
     pub memory_allocations: InternalCounter,
 }
 
 /// `wgpu-core`'s part of [`InternalCounters`].
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CoreCounters {
     // TODO    #[cfg(features=)]
 }
@@ -142,7 +147,7 @@ pub struct CoreCounters {
 ///
 /// Obtain this from
 /// [`Device::get_internal_counters()`](../wgpu/struct.Device.html#method.get_internal_counters).
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct InternalCounters {
     /// `wgpu-core` counters.
     pub core: CoreCounters,
@@ -162,7 +167,7 @@ pub struct AllocationReport {
 }
 
 /// Describes a memory block in the [`AllocatorReport`].
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct MemoryBlockReport {
     /// The size in bytes of this memory block.
     pub size: u64,

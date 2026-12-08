@@ -1,12 +1,14 @@
 //! [`Backend`], [`Backends`], and backend-specific options.
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use core::{hash::Hash, str::FromStr};
+
+use macro_rules_attribute::derive;
 
 #[cfg(any(feature = "serde", test))]
 use serde::{Deserialize, Serialize};
 
-use crate::link_to_wgpu_docs;
+use crate::{link_to_wgpu_docs, ConstDefault};
 
 #[cfg(doc)]
 use crate::InstanceDescriptor;
@@ -39,14 +41,29 @@ pub enum Backend {
     /// enables it, in addition to the ordinary requirement of [`Backends::NOOP`] being set.
     /// This ensures that applications not desiring a non-functional backend will not receive it.
     Noop = 0,
+
     /// Vulkan API (Windows, Linux, Android, MacOS via `vulkan-portability`/MoltenVK)
     Vulkan = 1,
+
     /// Metal API (Apple platforms)
     Metal = 2,
+
     /// Direct3D-12 (Windows)
     Dx12 = 3,
-    /// OpenGL 3.3+ (Windows), OpenGL ES 3.0+ (Linux, Android, MacOS via Angle), and WebGL2
+
+    /// OpenGL 3.3+, OpenGL ES 3.0+, WebGL2.
+    ///
+    /// - On Windows, this is normally OpenGL. If you build with
+    ///   `cfg(windows_angle)` to use ANGLE instead, then this is OpenGL ES.
+    ///
+    /// - On Linux, we create a full OpenGL context if possible (Mesa offers
+    ///   it), but if that fails we fall back to OpenGL ES.
+    ///
+    /// - On Android and macOS with ANGLE, we get OpenGL ES.
+    ///
+    /// - When running in a web browser, we get WebGL2.
     Gl = 4,
+
     /// WebGPU in the browser
     BrowserWebGpu = 5,
 }
@@ -97,8 +114,8 @@ bitflags::bitflags! {
         const VULKAN = 1 << Backend::Vulkan as u32;
 
         /// [`Backend::Gl`].
-        /// Supported on Linux/Android, the web through webassembly via WebGL, and Windows and
-        /// macOS/iOS via ANGLE
+        /// Supported on Linux/Android, the web through webassembly via WebGL, and
+        /// Windows through native OpenGL by default or ANGLE with `cfg(windows_angle)`.
         const GL = 1 << Backend::Gl as u32;
 
         /// [`Backend::Metal`].
@@ -207,12 +224,14 @@ impl Backends {
 /// Options that are passed to a given backend.
 ///
 /// Part of [`InstanceDescriptor`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Eq, PartialEq, ConstDefault!)]
 pub struct BackendOptions {
     /// Options for the OpenGL/OpenGLES backend, [`Backend::Gl`].
     pub gl: GlBackendOptions,
     /// Options for the DX12 backend, [`Backend::Dx12`].
     pub dx12: Dx12BackendOptions,
+    /// Options for the Vulkan backend, [`Backend::Vulkan`].
+    pub vulkan: VulkanBackendOptions,
     /// Options for the noop backend, [`Backend::Noop`].
     pub noop: NoopBackendOptions,
 }
@@ -226,6 +245,7 @@ impl BackendOptions {
         Self {
             gl: GlBackendOptions::from_env_or_default(),
             dx12: Dx12BackendOptions::from_env_or_default(),
+            vulkan: VulkanBackendOptions::from_env_or_default(),
             noop: NoopBackendOptions::from_env_or_default(),
         }
     }
@@ -238,6 +258,7 @@ impl BackendOptions {
         Self {
             gl: self.gl.with_env(),
             dx12: self.dx12.with_env(),
+            vulkan: self.vulkan.with_env(),
             noop: self.noop.with_env(),
         }
     }
@@ -246,7 +267,7 @@ impl BackendOptions {
 /// Configuration for the OpenGL/OpenGLES backend.
 ///
 /// Part of [`BackendOptions`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Eq, PartialEq, ConstDefault!)]
 pub struct GlBackendOptions {
     /// Which OpenGL ES 3 minor version to request, if using OpenGL ES.
     pub gles_minor_version: Gles3MinorVersion,
@@ -303,7 +324,7 @@ impl GlBackendOptions {
 ///
 /// Debug functions include `glPushDebugGroup`, `glPopDebugGroup`, `glObjectLabel`, etc.
 /// These are useful for debugging but can cause crashes on some buggy drivers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ConstDefault!)]
 pub enum GlDebugFns {
     /// Automatically decide whether to enable debug functions.
     ///
@@ -312,7 +333,7 @@ pub enum GlDebugFns {
     /// (e.g., Mali GPUs which can crash in `glPushDebugGroup`).
     ///
     /// This is the default behavior.
-    #[default]
+    #[custom(default)]
     Auto,
     /// Force enable debug functions if supported by the driver.
     ///
@@ -362,7 +383,7 @@ impl GlDebugFns {
 
 /// Used to force wgpu to expose certain features on passthrough shaders even when
 /// those features aren't present on runtime-compiled shaders
-#[derive(Default, Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, ConstDefault!)]
 pub struct ForceShaderModelToken {
     inner: Option<DxcShaderModel>,
 }
@@ -372,25 +393,25 @@ impl ForceShaderModelToken {
     /// # Safety
     /// Do not make use in runtime-compiled shaders of any features that may not be supported by the FXC or DXC
     /// version you use.
-    pub unsafe fn with_shader_model(sm: DxcShaderModel) -> Self {
+    pub const unsafe fn with_shader_model(sm: DxcShaderModel) -> Self {
         Self { inner: Some(sm) }
     }
 
     /// Returns the shader model version, if any, in this token.
-    pub fn get(&self) -> Option<DxcShaderModel> {
-        self.inner.clone()
+    pub const fn get(&self) -> Option<DxcShaderModel> {
+        self.inner
     }
 }
 
 /// Behavior when the Agility SDK fails to load.
 ///
 /// See [`Dx12AgilitySDK`] for details on the Agility SDK.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, ConstDefault!, PartialEq, Eq)]
 pub enum Dx12AgilitySDKLoadFailure {
     /// Log a warning and fall back to the system-installed D3D12 runtime.
     ///
     /// This is the default behavior and is appropriate for most applications.
-    #[default]
+    #[custom(default)]
     Fallback,
     /// Fail instance creation entirely if the Agility SDK cannot be loaded.
     ///
@@ -471,7 +492,7 @@ impl Dx12AgilitySDKLoadFailure {
 /// [win11-21h2]: https://support.microsoft.com/en-us/topic/august-22-2023-kb5029332-os-build-22000-2360-preview-8f8aec64-77b4-4225-9a0f-f0153204ae28
 /// [win10-22h2]: https://support.microsoft.com/en-gb/topic/august-22-2023-kb5029331-os-build-19045-3393-preview-9f6c1dbd-0ee6-469b-af24-f9d0bf35ca18
 /// [server-2022]: https://support.microsoft.com/en-au/topic/september-12-2023-kb5030216-os-build-20348-1970-34d4aff3-fd05-4270-b288-4ab6379c7f81
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Dx12AgilitySDK {
     /// The Agility SDK version number (e.g., 614 for SDK version 1.614.0).
     ///
@@ -533,7 +554,7 @@ impl Dx12AgilitySDK {
 /// Configuration for the DX12 backend.
 ///
 /// Part of [`BackendOptions`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Eq, PartialEq, ConstDefault!)]
 pub struct Dx12BackendOptions {
     /// Which DX12 shader compiler to use.
     pub shader_compiler: Dx12Compiler,
@@ -602,7 +623,7 @@ impl Dx12BackendOptions {
 /// Configuration for the noop backend.
 ///
 /// Part of [`BackendOptions`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Eq, PartialEq, ConstDefault!)]
 pub struct NoopBackendOptions {
     /// Whether to allow the noop backend to be used.
     ///
@@ -670,13 +691,13 @@ impl NoopBackendOptions {
     }
 }
 
-#[derive(Clone, Debug, Default, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, ConstDefault!, Copy, PartialEq, Eq)]
 /// Selects which kind of swapchain to use on DX12.
 pub enum Dx12SwapchainKind {
     /// Use a DXGI swapchain made directly from the window's HWND.
     ///
     /// This does not support transparency but has better support from developer tooling from RenderDoc.
-    #[default]
+    #[custom(default)]
     DxgiFromHwnd,
     /// Use a DXGI swapchain made from a DirectComposition visual made automatically from the window's HWND.
     ///
@@ -722,9 +743,135 @@ impl Dx12SwapchainKind {
     }
 }
 
+/// Configuration for the Vulkan backend.
+///
+/// Part of [`BackendOptions`].
+#[derive(Clone, Debug, Eq, PartialEq, ConstDefault!)]
+pub struct VulkanBackendOptions {
+    /// Which kind of swapchain to use.
+    pub swapchain_kind: VulkanSwapchainKind,
+    /// D3D12 Agility SDK to load for the interop device backing a DXGI [`swapchain_kind`].
+    ///
+    /// A `Dxgi*` swapchain kind presents through an interop D3D12 device; this is the same
+    /// [`Dx12AgilitySDK`] configuration the DX12 backend uses, applied to that device. Ignored for
+    /// [`VulkanSwapchainKind::Native`].
+    ///
+    /// [`swapchain_kind`]: Self::swapchain_kind
+    pub agility_sdk: Option<Dx12AgilitySDK>,
+}
+
+impl VulkanBackendOptions {
+    /// Choose Vulkan backend options by calling `from_env` on every field.
+    ///
+    /// See those methods for more information.
+    #[must_use]
+    pub fn from_env_or_default() -> Self {
+        let swapchain_kind = VulkanSwapchainKind::from_env().unwrap_or_default();
+        let agility_sdk = Dx12AgilitySDK::from_env();
+        Self {
+            swapchain_kind,
+            agility_sdk,
+        }
+    }
+
+    /// Takes the given options, modifies them based on the environment variables, and returns the result.
+    ///
+    /// This is equivalent to calling `with_env` on every field.
+    #[must_use]
+    pub fn with_env(self) -> Self {
+        let swapchain_kind = self.swapchain_kind.with_env();
+        let agility_sdk = self
+            .agility_sdk
+            .map(|sdk| sdk.with_env())
+            .or_else(Dx12AgilitySDK::from_env);
+        Self {
+            swapchain_kind,
+            agility_sdk,
+        }
+    }
+}
+
+/// Selects which kind of swapchain to use on Vulkan.
+///
+/// The DXGI kinds fall back to [`Self::Native`] for the whole instance, with a warning, if the
+/// platform is not Windows, or if the DXGI factory, `d3d12.dll`, or the D3D12 device factory is
+/// not available.
+///
+/// With a DXGI kind, presentation is not available on an adapter that has no LUID, no timeline
+/// semaphores, no `VK_KHR_external_memory_win32` or `VK_KHR_external_semaphore_win32`, or
+/// cannot import D3D12 fences. A surface only reports the formats that the adapter can import
+/// as D3D12 resources, and is not supported if there are none. Surface configuration fails if
+/// no DXGI adapter has the LUID of the Vulkan device, or if the D3D12 device on it does not
+/// support Shader Model 6.0. A missing LUID or missing Shader Model 6.0 support indicates old
+/// hardware or an old driver.
+#[derive(Clone, Copy, Debug, ConstDefault!, PartialEq, Eq)]
+pub enum VulkanSwapchainKind {
+    /// Use a native vulkan swapchain via `VK_KHR_swapchain`.
+    #[custom(default)]
+    Native,
+    /// Use a DXGI swapchain presenting directly to a HWND.
+    ///
+    /// This mode may give better frame pacing, lower latency, and more predictable performance than
+    /// the native swapchain on Windows.
+    ///
+    /// When using RenderDoc, this mode will cause RenderDoc to only capture the work on the D3D12 interop device,
+    /// not the work on the Vulkan device. However [`Device::start_graphics_debugger_capture`] will still function
+    /// correctly and result in a vulkan capture.
+    ///
+    /// Nsight and RGP profiling continue to work.
+    ///
+    /// To have a transparent window with DXGI, use [`Self::DxgiFromVisual`] instead.
+    ///
+    #[doc = link_to_wgpu_docs!(["`Device::start_graphics_debugger_capture`"]: "struct.Device.html#method.start_graphics_debugger_capture")]
+    DxgiFromHwnd,
+    /// Use a DXGI swapchain presenting to a DirectComposition visual created from the HWND.
+    ///
+    /// This mode may give better frame pacing, lower latency, and more predictable performance than
+    /// the native swapchain on Windows.
+    ///
+    /// Nsight and RGP profiling continue to work.
+    ///
+    /// This mode supports transparent windows, but does not have support from RenderDoc and may have memory overhead
+    /// compared to [`Self::DxgiFromHwnd`].
+    DxgiFromVisual,
+}
+
+impl VulkanSwapchainKind {
+    /// Choose which swapchain kind to use from the environment variable `WGPU_VULKAN_SWAPCHAIN_KIND`.
+    ///
+    /// Valid values, case insensitive:
+    /// - `native`
+    /// - `dxgi-hwnd`
+    /// - `dxgi-visual`
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        let value = crate::env::var("WGPU_VULKAN_SWAPCHAIN_KIND")
+            .as_deref()?
+            .to_lowercase();
+        match value.as_str() {
+            "native" => Some(Self::Native),
+            "dxgi-hwnd" => Some(Self::DxgiFromHwnd),
+            "dxgi-visual" => Some(Self::DxgiFromVisual),
+            _ => None,
+        }
+    }
+
+    /// Takes the given swapchain kind, modifies it based on the `WGPU_VULKAN_SWAPCHAIN_KIND` environment variable, and returns the result.
+    ///
+    /// See [`from_env`](Self::from_env) for more information.
+    #[must_use]
+    pub fn with_env(self) -> Self {
+        if let Some(swapchain_kind) = Self::from_env() {
+            swapchain_kind
+        } else {
+            self
+        }
+    }
+}
+
 /// DXC shader model.
-#[derive(Clone, Debug)]
-#[allow(missing_docs)]
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+#[expect(missing_docs, reason = "variants are self-explanatory version numbers")]
 pub enum DxcShaderModel {
     V6_0,
     V6_1,
@@ -775,7 +922,7 @@ impl DxcShaderModel {
 }
 
 /// Selects which DX12 shader compiler to use.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Eq, PartialEq, ConstDefault!)]
 pub enum Dx12Compiler {
     /// The Fxc compiler (default) is old, slow and unmaintained.
     ///
@@ -799,7 +946,7 @@ pub enum Dx12Compiler {
     /// Not available on `windows-aarch64-pc-*` targets.
     StaticDxc,
     /// Use statically-linked DXC if available. Otherwise check for dynamically linked DXC on the PATH. Finally, fallback to FXC.
-    #[default]
+    #[custom(default)]
     Auto,
 }
 
@@ -852,19 +999,24 @@ impl FromStr for Dx12Compiler {
             "staticdxc" => Self::StaticDxc,
             "fxc" => Self::Fxc,
             "auto" => Self::Auto,
-            _ => return Err("Expected `dynamicdxc` (alias `dxc`), `staticdxc`, `fxc`, or `auto`."),
+            path => Self::DynamicDxc {
+                dxc_path: path.to_string(),
+            },
         })
     }
 }
 
 /// Whether and how to use a waitable handle obtained from `GetFrameLatencyWaitableObject`.
-#[derive(Clone, Debug, Default)]
+///
+/// Only the DX12 backend uses this option. The DXGI swapchain of the Vulkan backend always waits
+/// for the waitable handle.
+#[derive(Clone, Debug, Eq, PartialEq, ConstDefault!)]
 pub enum Dx12UseFrameLatencyWaitableObject {
     /// Do not obtain a waitable handle and do not wait for it. The swapchain will
     /// be created without the `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` flag.
     None,
     /// Obtain a waitable handle and wait for it before acquiring the next swapchain image.
-    #[default]
+    #[custom(default)]
     Wait,
     /// Create the swapchain with the `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` flag and
     /// obtain a waitable handle, but do not wait for it before acquiring the next swapchain image.
@@ -908,10 +1060,10 @@ impl Dx12UseFrameLatencyWaitableObject {
 /// Selects which OpenGL ES 3 minor version to request.
 ///
 /// When using ANGLE as an OpenGL ES/EGL implementation, explicitly requesting `Version1` can provide a non-conformant ES 3.1 on APIs like D3D11.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, ConstDefault!, Eq, PartialEq, Hash)]
 pub enum Gles3MinorVersion {
     /// No explicit minor version is requested, the driver automatically picks the highest available.
-    #[default]
+    #[custom(default)]
     Automatic,
 
     /// Request an ES 3.0 context.
@@ -958,10 +1110,10 @@ impl Gles3MinorVersion {
 }
 
 /// Dictate the behavior of fences in OpenGL.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ConstDefault!)]
 pub enum GlFenceBehavior {
     /// Fences in OpenGL behave normally. If you don't know what to pick, this is what you want.
-    #[default]
+    #[custom(default)]
     Normal,
     /// Fences in OpenGL are short-circuited to always return `true` immediately.
     ///

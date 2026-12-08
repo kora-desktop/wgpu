@@ -1,5 +1,7 @@
 use alloc::boxed::Box;
-use core::ops::{Deref, RangeBounds};
+use core::fmt;
+use core::mem::ManuallyDrop;
+use core::ops::RangeBounds;
 
 use crate::{api::DeferredCommandBufferActions, *};
 
@@ -33,6 +35,15 @@ impl Queue {
             inner: dispatch::DispatchQueue::custom(queue),
         }
     }
+
+    /// Returns the underlying [`webgpu::GpuQueue`] handle if this `Queue`
+    /// is on the WebGPU backend, otherwise `None`.
+    ///
+    /// [`webgpu::GpuQueue`]: crate::webgpu::GpuQueue
+    #[cfg(webgpu)]
+    pub fn as_webgpu(&self) -> Option<&webgpu::GpuQueue> {
+        self.inner.as_webgpu_opt().map(|wq| &wq.inner)
+    }
 }
 
 /// Identifier for a particular call to [`Queue::submit`]. Can be used
@@ -60,7 +71,7 @@ pub struct QueueWriteBufferView {
     queue: Queue,
     buffer: Buffer,
     offset: BufferAddress,
-    inner: dispatch::DispatchQueueWriteBuffer,
+    inner: ManuallyDrop<dispatch::DispatchQueueWriteBuffer>,
 }
 #[cfg(send_sync)]
 static_assertions::assert_impl_all!(QueueWriteBufferView: Send, Sync);
@@ -73,11 +84,23 @@ impl QueueWriteBufferView {
     }
 }
 
+impl fmt::Debug for QueueWriteBufferView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueueWriteBufferView")
+            .field("buffer", &self.buffer)
+            .field("offset", &self.offset)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for QueueWriteBufferView {
     fn drop(&mut self) {
         self.queue
             .inner
-            .write_staging_buffer(&self.buffer.inner, self.offset, &self.inner);
+            .write_staging_buffer(&self.buffer.inner, self.offset, unsafe {
+                // SAFETY: We are in drop
+                ManuallyDrop::take(&mut self.inner)
+            });
     }
 }
 
@@ -206,7 +229,7 @@ impl Queue {
             queue: self.clone(),
             buffer: buffer.clone(),
             offset,
-            inner: staging_buffer,
+            inner: ManuallyDrop::new(staging_buffer),
         })
     }
 
@@ -254,10 +277,12 @@ impl Queue {
     }
 
     /// Submits a series of finished command buffers for execution.
+    ///
+    /// Returns `Some` if the submission started and can be waited on via a `poll`, or `None` otherwise. On the WebGPU backend, it always returns `None` (even for successful submissions), because the WebGPU backend does not support waiting for a particular submission.
     pub fn submit<I: IntoIterator<Item = CommandBuffer>>(
         &self,
         command_buffers: I,
-    ) -> SubmissionIndex {
+    ) -> Option<SubmissionIndex> {
         // As submit drains the iterator (even on error), collect deferred actions
         // from each CommandBuffer along the way.
         let mut actions = DeferredCommandBufferActions::default();
@@ -271,7 +296,7 @@ impl Queue {
         // Execute all deferred actions after submit.
         actions.execute(&self.inner);
 
-        SubmissionIndex { index }
+        index.map(|index| SubmissionIndex { index })
     }
 
     /// Gets the amount of nanoseconds each tick of a timestamp query represents.
@@ -327,6 +352,8 @@ impl Queue {
     /// - The queue is not from the backend specified by `A`.
     /// - The queue is from the `webgpu` or `custom` backend.
     ///
+    /// On the `webgpu` backend, use `as_webgpu` instead.
+    ///
     /// # Safety
     ///
     /// - The returned resource must not be destroyed unless the guard
@@ -338,9 +365,39 @@ impl Queue {
     #[cfg(wgpu_core)]
     pub unsafe fn as_hal<A: hal::Api>(
         &self,
-    ) -> Option<impl Deref<Target = A::Queue> + WasmNotSendSync> {
+    ) -> Option<impl core::ops::Deref<Target = A::Queue> + WasmNotSendSync> {
         let queue = self.inner.as_core_opt()?;
-        unsafe { queue.context.queue_as_hal::<A>(queue) }
+        unsafe { queue.as_hal::<A>() }
+    }
+
+    /// Schedule a surface texture to be presented on the owning surface.
+    ///
+    /// Should be called after any work on the texture is submitted via [`Queue::submit`].
+    /// If no work was submitted, the texture will be cleared automatically before presenting.
+    ///
+    /// # Platform dependent behavior
+    ///
+    /// On Wayland, `present` will attach a `wl_buffer` to the underlying `wl_surface` and commit the new surface
+    /// state. If it is desired to do things such as request a frame callback, scale the surface using the viewporter
+    /// or synchronize other double buffered state, then these operations should be done before the call to `present`.
+    pub fn present(&self, surface_texture: SurfaceTexture) {
+        self.present_with_damage(surface_texture, &[]);
+    }
+
+    /// Like [`present`](Self::present), but with a hint of which regions changed since the last
+    /// present, in pixels. Rects are clipped to the surface, and backends without incremental
+    /// presentation ignore them.
+    ///
+    /// The texture must still contain the whole frame, since the compositor may use any part
+    /// of it.
+    pub fn present_with_damage(
+        &self,
+        mut surface_texture: SurfaceTexture,
+        damage_rects: &[wgt::Rect<u32>],
+    ) {
+        surface_texture.presented = true;
+        self.inner
+            .present_with_damage(&surface_texture.detail, damage_rects);
     }
 
     /// Compact a BLAS, it must have had [`Blas::prepare_compaction_async`] called on it and had the
@@ -354,5 +411,24 @@ impl Queue {
             handle,
             inner: dispatch,
         }
+    }
+}
+
+#[cfg(wgpu_core)]
+impl Queue {
+    /// Create a new queue of wgpu from a wgpu-core queue.
+    ///
+    /// # Arguments
+    ///
+    /// - `core_queue` - wgpu-core queue.
+    pub fn from_core(core_queue: alloc::sync::Arc<wgc::device::queue::Queue>) -> Self {
+        Self {
+            inner: crate::backend::wgpu_core::CoreQueue::from_core(core_queue).into(),
+        }
+    }
+
+    /// Returns the underlying wgpu-core queue if this `Queue` is on the wgpu-core backend, otherwise `None`.
+    pub fn as_core(&self) -> Option<alloc::sync::Arc<wgc::device::queue::Queue>> {
+        self.inner.as_core_opt().map(|cq| cq.as_core())
     }
 }

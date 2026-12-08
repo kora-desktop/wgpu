@@ -26,6 +26,21 @@ pub struct BlasTriangleGeometrySizeDescriptor {
     pub flags: AccelerationStructureGeometryFlags,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+/// Descriptor for size-defining attributes of one AABB geometry group in a bottom level acceleration structure.
+///
+/// Each primitive is one axis-aligned bounding box, typically stored as two `vec3<f32>` min/max corners.
+pub struct BlasAABBGeometrySizeDescriptor {
+    /// Number of AABB primitives in this geometry.
+    pub primitive_count: u32,
+    /// Flags for the geometry.
+    pub flags: AccelerationStructureGeometryFlags,
+}
+
+/// Minimum stride for AABB geometry (24 bytes: two `vec3<f32>`).
+pub const AABB_GEOMETRY_MIN_STRIDE: crate::BufferAddress = 24;
+
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 /// Descriptor for all size defining attributes of all geometries inside a bottom level acceleration structure.
@@ -34,6 +49,11 @@ pub enum BlasGeometrySizeDescriptors {
     Triangles {
         /// Descriptor for each triangle geometry.
         descriptors: Vec<BlasTriangleGeometrySizeDescriptor>,
+    },
+    /// AABB geometry version.
+    AABBs {
+        /// Descriptor for each AABB geometry.
+        descriptors: Vec<BlasAABBGeometrySizeDescriptor>,
     },
 }
 
@@ -66,7 +86,7 @@ pub struct CreateBlasDescriptor<L> {
 
 impl<L> CreateBlasDescriptor<L> {
     /// Takes a closure and maps the label of the blas descriptor into another.
-    pub fn map_label<K>(&self, fun: impl FnOnce(&L) -> K) -> CreateBlasDescriptor<K> {
+    pub fn map_label<'a, K>(&'a self, fun: impl FnOnce(&'a L) -> K) -> CreateBlasDescriptor<K> {
         CreateBlasDescriptor {
             label: fun(&self.label),
             flags: self.flags,
@@ -92,7 +112,7 @@ pub struct CreateTlasDescriptor<L> {
 
 impl<L> CreateTlasDescriptor<L> {
     /// Takes a closure and maps the label of the blas descriptor into another.
-    pub fn map_label<K>(&self, fun: impl FnOnce(&L) -> K) -> CreateTlasDescriptor<K> {
+    pub fn map_label<'a, K>(&'a self, fun: impl FnOnce(&'a L) -> K) -> CreateTlasDescriptor<K> {
         CreateTlasDescriptor {
             label: fun(&self.label),
             flags: self.flags,
@@ -113,6 +133,9 @@ bitflags::bitflags!(
         const ALLOW_UPDATE = 1 << 0;
         /// Allow the acceleration structure to be compacted in a copy operation
         /// (`Blas::prepare_for_compaction`, `CommandEncoder::compact_blas`).
+        ///
+        /// Some backends allocate structures with this flag from memory meant for
+        /// short-lived resources. Only set it on structures you compact soon after building.
         const ALLOW_COMPACTION = 1 << 1;
         /// Optimize for fast ray tracing performance, recommended if the geometry is unlikely
         /// to change (e.g. in a game: non-interactive scene geometry)
@@ -136,16 +159,16 @@ bitflags::bitflags!(
     #[cfg_attr(feature = "serde", serde(transparent))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct AccelerationStructureGeometryFlags: u8 {
-        /// Is OPAQUE (is there no alpha test) recommended as currently in naga there is no
-        /// candidate intersections yet so currently BLASes without this flag will not have hits.
-        /// Not enabling this makes the BLAS unable to be interacted with in WGSL.
+        /// Is OPAQUE (there is no alpha test). This disables any-hit shaders on a ray tracing pipeline
+        /// and automatically commits triangle intersections when using ray queries, meaning it does not
+        /// have to return to user code.
         const OPAQUE = 1 << 0;
-        /// NO_DUPLICATE_ANY_HIT_INVOCATION, not useful unless using hal with wgpu, ray-tracing
-        /// pipelines are not supported in wgpu so any-hit shaders do not exist. For when any-hit
-        /// shaders are implemented (or experienced users who combine this with an underlying library:
-        /// for any primitive (triangle or AABB) multiple any-hit shaders sometimes may be invoked
-        /// (especially in AABBs like a sphere), if this flag in present only one hit on a primitive may
-        /// invoke an any-hit shader.
+        /// Without this flag, any primitive (triangle or AABB) may invoke multiple any-hit shaders
+        /// (an implementation could, for example, split primitives if they got too large), if this
+        /// flag in present only one hit on a primitive may invoke an any-hit shader. This is
+        /// recommended if the any-hit shader is expensive, but you cannot use
+        /// [`AccelerationStructureGeometryFlags::OPAQUE`]. With ray queries, this likewise limits
+        /// each primitive to returning at most one candidate intersection.
         const NO_DUPLICATE_ANY_HIT_INVOCATION = 1 << 1;
     }
 );
@@ -175,3 +198,23 @@ pub const TRANSFORM_BUFFER_ALIGNMENT: crate::BufferAddress = 16;
 
 /// Alignment requirement for instance buffers used in acceleration structure builds (`build_acceleration_structures_unsafe_tlas`)
 pub const INSTANCE_BUFFER_ALIGNMENT: crate::BufferAddress = 16;
+
+bitflags::bitflags! {
+    /// Flags for the instances in top level acceleration structures
+    #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+    #[cfg_attr(feature = "serde", serde(transparent))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct AccelerationStructureInstanceFlags: u8 {
+        /// Changes the front face from the default of clockwise
+        /// to counterclockwise.
+        const FRONT_FACE_CCW = 1 << 0;
+        /// Forces the instance to be treated as if it was opaque. This overrides
+        /// [AccelerationStructureGeometryFlags] and is in turn overridden by the ray flags in
+        /// the shader.
+        const FORCE_OPAQUE = 1 << 1;
+        /// Forces the instance to be treated as if it was not opaque. This overrides
+        /// [AccelerationStructureGeometryFlags] and is in turn overridden by the ray flags in
+        /// the shader.
+        const FORCE_NO_OPAQUE = 1 << 2;
+    }
+}

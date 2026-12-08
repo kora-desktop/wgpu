@@ -6,14 +6,15 @@ use wgpu::{
     PollType, TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
     TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
 };
-use wgpu_macros::gpu_test;
-use wgpu_test::{GpuTestConfiguration, GpuTestInitializer, TestParameters, TestingContext};
+use wgpu_test::{
+    apply, gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters, TestingContext,
+};
 
 pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
     vec.extend([TEXTURE_BINDING, SINGLE_SCALAR_LOAD]);
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static TEXTURE_BINDING: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -37,6 +38,7 @@ fn texture_binding(ctx: TestingContext) {
         format: TextureFormat::Rg32Float,
         usage: TextureUsages::STORAGE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let shader = ctx
         .device
@@ -70,7 +72,7 @@ fn texture_binding(ctx: TestingContext) {
     ctx.queue.submit([encoder.finish()]);
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static SINGLE_SCALAR_LOAD: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -93,6 +95,7 @@ fn single_scalar_load(ctx: TestingContext) {
         format: TextureFormat::R32Float,
         usage: TextureUsages::STORAGE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let texture_write = ctx.device.create_texture(&TextureDescriptor {
         label: None,
@@ -107,6 +110,7 @@ fn single_scalar_load(ctx: TestingContext) {
         format: TextureFormat::Rgba32Float,
         usage: TextureUsages::STORAGE_BINDING | TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let buffer = ctx.device.create_buffer(&BufferDescriptor {
         label: None,
@@ -184,6 +188,6 @@ fn single_scalar_load(ctx: TestingContext) {
     ctx.device.poll(PollType::wait_indefinitely()).unwrap();
     recv.recv_timeout(Duration::from_secs(10))
         .expect("mapping should not take this long");
-    let val = *bytemuck::from_bytes::<[f32; 4]>(&buffer.slice(..).get_mapped_range());
+    let val = *bytemuck::from_bytes::<[f32; 4]>(&buffer.slice(..).get_mapped_range().unwrap());
     assert_eq!(val, [0.0, 0.0, 0.0, 1.0]);
 }

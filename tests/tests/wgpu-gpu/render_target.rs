@@ -3,7 +3,7 @@ use wgpu::{
     vertex_attr_array,
 };
 use wgpu_test::{
-    gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters, TestingContext,
+    apply, gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters, TestingContext,
 };
 
 pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
@@ -16,22 +16,22 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
     ]);
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static DRAW_TO_2D_VIEW: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default())
     .run_async(|ctx| run_test(ctx, wgpu::TextureViewDimension::D2, false));
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static DRAW_TO_2D_ARRAY_VIEW: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default())
     .run_async(|ctx| run_test(ctx, wgpu::TextureViewDimension::D2Array, false));
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static RESOLVE_TO_2D_VIEW: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default())
     .run_async(|ctx| run_test(ctx, wgpu::TextureViewDimension::D2, true));
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static RESOLVE_TO_2D_ARRAY_VIEW: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default())
     .run_async(|ctx| run_test(ctx, wgpu::TextureViewDimension::D2Array, true));
@@ -80,11 +80,11 @@ async fn run_test(
         label: None,
         layout: None,
         vertex: wgpu::VertexState {
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: 8,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &vertex_attr_array![0 => Float32x2],
-            }],
+            })],
             module: &shader,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
@@ -139,6 +139,7 @@ async fn run_test(
         format: wgpu::TextureFormat::R8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
 
     let readback_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -167,6 +168,7 @@ async fn run_test(
                 format: wgpu::TextureFormat::R8Unorm,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let ms_texture_view = ms_texture.create_view(&wgpu::TextureViewDescriptor::default());
             Some(ms_texture_view)
@@ -184,6 +186,7 @@ async fn run_test(
                 mip_level_count: Some(1),
                 base_array_layer: layer,
                 array_layer_count: Some(1),
+                swizzle: wgpu::TextureComponentSwizzle::default(),
             });
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
@@ -244,12 +247,12 @@ async fn run_test(
         .await
         .unwrap();
 
-    let data = slice.get_mapped_range();
+    let data = slice.get_mapped_range().unwrap();
     let succeeded = data.iter().all(|b| *b == u8::MAX);
     assert!(succeeded);
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static DRAW_TO_3D_VIEW: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -305,11 +308,11 @@ async fn run_test_3d(ctx: TestingContext) {
         label: None,
         layout: None,
         vertex: wgpu::VertexState {
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: 8,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &vertex_attr_array![0 => Float32x2],
-            }],
+            })],
             module: &shader,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
@@ -361,6 +364,7 @@ async fn run_test_3d(ctx: TestingContext) {
         format: wgpu::TextureFormat::R8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
 
     let readback_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -436,7 +440,7 @@ async fn run_test_3d(ctx: TestingContext) {
         .await
         .unwrap();
 
-    let data = slice.get_mapped_range();
+    let data = slice.get_mapped_range().unwrap();
     let succeeded = data.iter().all(|b| *b == u8::MAX);
     assert!(succeeded);
 }

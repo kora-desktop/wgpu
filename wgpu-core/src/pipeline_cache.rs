@@ -162,7 +162,7 @@ struct PipelineCacheHeader {
     ///
     /// This should e.g. contain driver version and/or intermediate compiler versions
     validation_key: [u8; 16],
-    /// The length of the data which is sent to/recieved from the backend
+    /// The length of the data which is sent to/received from the backend
     data_size: u64,
     /// Space reserved for a hash of the data in future
     ///
@@ -232,6 +232,14 @@ fn adapter_key(adapter: &AdapterInfo) -> Result<[u8; 15], PipelineCacheValidatio
                 255, 255, 255, v[0], v[1], v[2], v[3], d[0], d[1], d[2], d[3], 255, 255, 255, 255,
             ];
             Ok(adapter)
+        }
+        // The driver's version is in the validation key.
+        wgt::Backend::Gl => {
+            let v: [u8; 4] = adapter.vendor.to_be_bytes();
+            let d: [u8; 4] = adapter.device.to_be_bytes();
+            Ok([
+                255, 255, 254, v[0], v[1], v[2], v[3], d[0], d[1], d[2], d[3], 255, 255, 255, 255,
+            ])
         }
         _ => Err(PipelineCacheValidationError::Unsupported),
     }
@@ -325,7 +333,7 @@ mod tests {
         backend: wgt::Backend::Vulkan,
         subgroup_min_size: 32,
         subgroup_max_size: 32,
-        transient_saves_memory: true,
+        transient_saves_memory: Some(true),
         limit_bucket: None,
     };
 

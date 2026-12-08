@@ -6,6 +6,11 @@ use once_cell::race::OnceBox;
 use std::sync::LazyLock;
 
 #[cfg(std)]
+// Suppress cargo::unused_dependencies lint (since we can’t express “depend on once_cell
+// only if not(std)”).
+use once_cell as _;
+
+#[cfg(std)]
 type Inner<T> = LazyLock<T, fn() -> T>;
 #[cfg(no_std)]
 type Inner<T> = OnceBox<T>;
@@ -14,6 +19,7 @@ type Inner<T> = OnceBox<T>;
 ///
 /// [`LazyLock`]: https://doc.rust-lang.org/stable/std/sync/struct.LazyLock.html
 /// [`OnceBox`]: https://docs.rs/once_cell/latest/once_cell/race/struct.OnceBox.html
+#[derive(Debug)]
 pub struct RacyLock<T: 'static> {
     inner: Inner<T>,
     #[cfg(no_std)]

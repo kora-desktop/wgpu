@@ -1,11 +1,11 @@
 use wgpu::{util::DeviceExt, DownlevelFlags, Limits, TextureFormat};
-use wgpu_test::{gpu_test, GpuTestConfiguration, TestParameters, TestingContext};
+use wgpu_test::{apply, gpu_test, GpuTestConfiguration, TestParameters, TestingContext};
 
 pub fn all_tests(vec: &mut Vec<wgpu_test::GpuTestInitializer>) {
     vec.push(REINTERPRET_SRGB);
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static REINTERPRET_SRGB: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -81,6 +81,7 @@ async fn reinterpret(
             mip_level_count: 1,
             sample_count: 1,
             view_formats: &[reinterpret_to],
+            texture_binding_view_dimension: None,
         },
         wgpu::util::TextureDataOrder::LayerMajor,
         bytemuck::cast_slice(src_data),
@@ -134,6 +135,7 @@ async fn reinterpret(
         format: src_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -194,7 +196,7 @@ async fn reinterpret(
         .await
         .unwrap();
 
-    let data: Vec<u8> = slice.get_mapped_range().to_vec();
+    let data: Vec<u8> = slice.get_mapped_range().unwrap().to_vec();
     let tolerance_data: [[u8; 4]; 4] = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [1, 1, 1, 0]];
 
     for h in 0..size.height {

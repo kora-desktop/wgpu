@@ -40,8 +40,8 @@ pub struct ShaderRuntimeChecks {
     ///   `getCandidateHitVertexPositions` or `rayQueryGetCandidateIntersection` is called
     /// - `rayQueryProceed` must have been called and have returned false before `rayQueryGetCommittedIntersection`
     ///   or `getCommittedHitVertexPositions` are called
-    ///
-    /// It is the aim that these cases will not cause UB if this is set to true, but currently this will still happen on DX12 and Metal.
+    /// - when calling `rayQueryInitialize`, the ray desc argument must not contain NaNs in any floating point
+    ///   values and must not contain Infs in any component of `dir`, `origin`, `tmin`
     pub ray_query_initialization_tracking: bool,
 
     /// If false, task shaders will not validate that the mesh shader grid they dispatch is within legal limits.
@@ -50,41 +50,38 @@ pub struct ShaderRuntimeChecks {
     /// If false, mesh shaders won't clamp the output primitives' vertex indices, which can lead to
     /// undefined behavior and arbitrary memory access.
     pub mesh_shader_primitive_indices_clamp: bool,
+
+    /// If false, integer division and modulo operations will use raw instructions
+    /// without guards against division by zero or signed integer overflow
+    /// (`INT_MIN / -1`). The caller **MUST** ensure that all divisors are non-zero
+    /// and that no signed overflow occurs.
+    pub int_div_checks: bool,
 }
 
 impl ShaderRuntimeChecks {
     /// Creates a new configuration where the shader is fully checked.
     #[must_use]
     pub const fn checked() -> Self {
-        unsafe { Self::all(true) }
+        Self::all(true)
     }
 
     /// Creates a new configuration where none of the checks are performed.
-    ///
-    /// # Safety
-    ///
-    /// See the documentation for the `set_*` methods for the safety requirements
-    /// of each sub-configuration.
     #[must_use]
     pub const fn unchecked() -> Self {
-        unsafe { Self::all(false) }
+        Self::all(false)
     }
 
     /// Creates a new configuration where all checks are enabled or disabled. To safely
     /// create a configuration with all checks enabled, use [`ShaderRuntimeChecks::checked`].
-    ///
-    /// # Safety
-    ///
-    /// See the documentation for the `set_*` methods for the safety requirements
-    /// of each sub-configuration.
     #[must_use]
-    pub const unsafe fn all(all_checks: bool) -> Self {
+    pub const fn all(all_checks: bool) -> Self {
         Self {
             bounds_checks: all_checks,
             force_loop_bounding: all_checks,
             ray_query_initialization_tracking: all_checks,
             task_shader_dispatch_tracking: all_checks,
             mesh_shader_primitive_indices_clamp: all_checks,
+            int_div_checks: all_checks,
         }
     }
 }
@@ -95,16 +92,30 @@ impl Default for ShaderRuntimeChecks {
     }
 }
 
+/// Describes a single entry point in a passthrough shader descriptor.
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PassthroughShaderEntryPoint<'a> {
+    /// The name of the entry point. Only used in validation and for GLSL or DXIL.
+    pub name: Cow<'a, str>,
+    /// Number of workgroups in each dimension x, y and z. Only used for metal with
+    /// compute-like shader stages.
+    pub workgroup_size: (u32, u32, u32),
+}
+
 /// Descriptor for a shader module given by any of several sources.
 /// These shaders are passed through directly to the underlying api.
 /// At least one shader type that may be used by the backend must be `Some` or a panic is raised.
+///
+/// Note that you shouldn't expect this to work with bindings except on SPIR-V, and even on SPIR-V
+/// there will be some caveats.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CreateShaderModuleDescriptorPassthrough<'a, L> {
     /// Debug label of the shader module. This will show up in graphics debuggers for easy identification.
     pub label: L,
-    /// Number of workgroups in each dimension x, y and z. Unused for Spir-V.
-    pub num_workgroups: (u32, u32, u32),
+    /// The list of entry points and their corresponding workgroup sizes.
+    pub entry_points: Cow<'a, [PassthroughShaderEntryPoint<'a>]>,
 
     /// Binary SPIR-V data, in 4-byte words.
     pub spirv: Option<Cow<'a, [u32]>>,
@@ -128,7 +139,7 @@ impl<'a, L: Default> Default for CreateShaderModuleDescriptorPassthrough<'a, L> 
     fn default() -> Self {
         Self {
             label: Default::default(),
-            num_workgroups: (0, 0, 0),
+            entry_points: Cow::Borrowed(&[]),
             spirv: None,
             dxil: None,
             metallib: None,
@@ -148,7 +159,7 @@ impl<'a, L> CreateShaderModuleDescriptorPassthrough<'a, L> {
     ) -> CreateShaderModuleDescriptorPassthrough<'a, K> {
         CreateShaderModuleDescriptorPassthrough {
             label: fun(&self.label),
-            num_workgroups: self.num_workgroups,
+            entry_points: self.entry_points.clone(),
             spirv: self.spirv.clone(),
             metallib: self.metallib.clone(),
             dxil: self.dxil.clone(),

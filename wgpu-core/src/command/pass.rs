@@ -7,15 +7,15 @@ use crate::command::{
     QueryUseError,
 };
 use crate::device::{Device, DeviceError, MissingFeatures};
-use crate::pipeline::LateSizedBufferGroup;
-use crate::resource::{DestroyedResourceError, Labeled, ParentDevice, QuerySet};
+use crate::resource::{
+    DestroyedResourceError, InvalidOrDestroyedResourceError, Labeled, ParentDevice, QuerySet,
+};
 use crate::track::{ResourceUsageCompatibilityError, UsageScope};
 use crate::{api_log, binding_model};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::str;
 use thiserror::Error;
-use wgt::error::{ErrorType, WebGpuError};
 use wgt::DynamicOffset;
 
 #[derive(Clone, Debug, Error)]
@@ -31,13 +31,84 @@ pub struct BindGroupIndexOutOfRange {
 #[error("Pipeline must be set")]
 pub struct MissingPipeline;
 
-#[derive(Clone, Debug, Error)]
-#[error("Setting `values_offset` to be `None` is only for internal use in render bundles")]
-pub struct InvalidValuesOffset;
+#[derive(Debug, Default)]
+pub(crate) struct ImmediateState {
+    pub(crate) immediates: Vec<u32>,
+    pub(crate) immediates_dirty: bool,
+    /// A bitmask, tracking which 4-byte slots have been written via `set_immediates`.
+    /// Checked against the pipeline's required slots before each draw call.
+    pub(crate) immediate_slots_set: naga::valid::ImmediateSlots,
+}
 
-impl WebGpuError for InvalidValuesOffset {
-    fn webgpu_error_type(&self) -> ErrorType {
-        ErrorType::Validation
+impl ImmediateState {
+    pub(crate) fn set_immediates<E>(
+        &mut self,
+        limits: &wgt::Limits,
+        offset_bytes: u32,
+        data: &[u32],
+    ) -> Result<(), E>
+    where
+        E: From<ImmediateUploadError>,
+    {
+        // Alignment has been validated when pushing `SetImmediate` commands.
+
+        let offset_bytes_usize = offset_bytes as usize;
+        let size_bytes = data.len().saturating_mul(size_of::<u32>());
+        if size_bytes
+            .checked_add(offset_bytes_usize)
+            .is_none_or(|end_offset| end_offset > limits.max_immediate_size as usize)
+        {
+            return Err(ImmediateUploadError::EndOffsetBeyondLimit {
+                start_offset: offset_bytes,
+                size_bytes,
+                limit: limits.max_immediate_size,
+            }
+            .into());
+        }
+
+        let end_offset_bytes = offset_bytes_usize + size_bytes;
+        let size_per_elem = size_of::<u32>();
+        if self.immediates.len() < end_offset_bytes / size_per_elem {
+            self.immediates.resize(end_offset_bytes / size_per_elem, 0);
+        }
+        self.immediates[offset_bytes_usize / size_per_elem..end_offset_bytes / size_per_elem]
+            .copy_from_slice(data);
+        self.immediate_slots_set |=
+            naga::valid::ImmediateSlots::from_range(offset_bytes, size_bytes.try_into().unwrap())
+                .expect("maxImmediateSize should not exceed 256");
+        self.immediates_dirty = true;
+
+        Ok(())
+    }
+
+    /// Marks the immediates as clean and returns the dirty immediates that `layout` can hold.
+    ///
+    /// Returns `None` if there is nothing to write.
+    pub(crate) fn take_dirty(&mut self, layout: &binding_model::PipelineLayout) -> Option<&[u32]> {
+        if !core::mem::take(&mut self.immediates_dirty) {
+            return None;
+        }
+        let len = self
+            .immediates
+            .len()
+            .min(layout.immediate_size as usize / size_of::<u32>());
+        if len == 0 {
+            return None;
+        }
+        Some(&self.immediates[..len])
+    }
+
+    pub(crate) fn flush_immediates(
+        &mut self,
+        layout: &Arc<binding_model::PipelineLayout>,
+        raw_encoder: &mut dyn hal::DynCommandEncoder,
+    ) {
+        if let Some(data) = self.take_dirty(layout) {
+            // SAFETY: The range of immediates written is within layout immediate size.
+            unsafe {
+                raw_encoder.set_immediates(layout.raw().unwrap(), 0, data);
+            }
+        }
     }
 }
 
@@ -57,6 +128,8 @@ pub(crate) struct PassState<'scope, 'snatch_guard, 'cmd_enc> {
     pub(crate) dynamic_offset_count: usize,
 
     pub(crate) string_offset: usize,
+
+    pub(crate) immediate_state: ImmediateState,
 }
 
 pub(crate) fn set_bind_group<E>(
@@ -141,14 +214,16 @@ where
 ///
 /// See the compute pass version of `State::flush_bindings` for an explanation
 /// of some differences in handling the two types of passes.
-pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), DestroyedResourceError> {
+pub(super) fn flush_bindings_helper(
+    state: &mut PassState,
+) -> Result<(), InvalidOrDestroyedResourceError> {
     let start = state.binder.take_rebind_start_index();
     let entries = state.binder.list_valid_with_start(start);
     let pipeline_layout = state.binder.pipeline_layout.as_ref().unwrap();
 
     for (i, bind_group, dynamic_offsets) in entries {
         state.base.buffer_memory_init_actions.extend(
-            bind_group.used_buffer_ranges.iter().filter_map(|action| {
+            bind_group.buffer_init_actions.iter().filter_map(|action| {
                 action
                     .buffer
                     .initialization_status
@@ -156,12 +231,12 @@ pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), Destroy
                     .check_action(action)
             }),
         );
-        for action in bind_group.used_texture_ranges.iter() {
+        for action in bind_group.texture_init_actions.iter() {
             state.pending_discard_init_fixups.extend(
                 state
                     .base
                     .texture_memory_actions
-                    .register_init_action(action),
+                    .register_init_action(action, None),
             );
         }
 
@@ -169,14 +244,16 @@ pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), Destroy
             .used
             .acceleration_structures
             .into_iter()
-            .map(|tlas| crate::ray_tracing::AsAction::UseTlas(tlas.clone()));
+            .map(|tlas| crate::ray_tracing::AsAction::BindTlas(tlas.clone()));
 
         state.base.as_actions.extend(used_resource);
 
         let raw_bg = bind_group.try_raw(state.base.snatch_guard)?;
         unsafe {
             state.base.raw_encoder.set_bind_group(
-                pipeline_layout.raw(),
+                pipeline_layout
+                    .raw()
+                    .expect("Pipeline layout should be valid at this point"),
                 i as u32,
                 raw_bg,
                 dynamic_offsets,
@@ -187,94 +264,31 @@ pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), Destroy
     Ok(())
 }
 
-pub(super) fn change_pipeline_layout<E, F: FnOnce()>(
+pub(super) fn change_pipeline_layout<E>(
     state: &mut PassState,
     pipeline_layout: &Arc<binding_model::PipelineLayout>,
-    late_sized_buffer_groups: &[LateSizedBufferGroup],
-    f: F,
 ) -> Result<(), E>
 where
     E: From<DestroyedResourceError>,
 {
-    if state
-        .binder
-        .change_pipeline_layout(pipeline_layout, late_sized_buffer_groups)
-    {
-        f();
-
-        super::immediates_clear(
-            0,
-            pipeline_layout.immediate_size,
-            |clear_offset, clear_data| unsafe {
-                state.base.raw_encoder.set_immediates(
-                    pipeline_layout.raw(),
-                    clear_offset,
-                    clear_data,
-                );
-            },
-        );
+    if state.binder.change_pipeline_layout(pipeline_layout) {
+        state.immediate_state.immediates_dirty = true;
     }
     Ok(())
 }
 
-pub(crate) fn set_immediates<E, F: FnOnce(&[u32])>(
-    state: &mut PassState,
-    immediates_data: &[u32],
+pub(crate) fn validate_immediates_alignment(
     offset: u32,
-    size_bytes: u32,
-    values_offset: Option<u32>,
-    f: F,
-) -> Result<(), E>
-where
-    E: From<ImmediateUploadError> + From<InvalidValuesOffset> + From<MissingPipeline>,
-{
-    api_log!("Pass::set_immediates");
-
-    let values_offset = values_offset.ok_or(InvalidValuesOffset)?;
-
-    let pipeline_layout = state
-        .binder
-        .pipeline_layout
-        .as_ref()
-        .ok_or(MissingPipeline)?;
-
-    pipeline_layout.validate_immediates_ranges(offset, size_bytes)?;
-
-    let values_offset_usize = usize::try_from(values_offset)
-        .expect("`values_offset` is outside the bounds of `usize` (!?)");
-    if values_offset_usize > immediates_data.len() {
-        return Err(ImmediateUploadError::ValueStartIndexOverrun {
-            start_index: values_offset,
-            data_size: immediates_data.len(),
-        }
-        .into());
+    size_bytes: usize,
+) -> Result<(), ImmediateUploadError> {
+    if !offset.is_multiple_of(wgt::IMMEDIATE_DATA_ALIGNMENT) {
+        return Err(ImmediateUploadError::StartOffsetUnaligned(offset));
     }
 
-    // NOTE: The `validate_immediates_ranges` call above validates `size_bytes` is aligned.
-    let size_immediate_elements = size_bytes / wgt::IMMEDIATE_DATA_ALIGNMENT;
-    let size_immediate_elements_usize = usize::try_from(size_immediate_elements)
-        .expect("`size_immediate_elements` is outside the bounds of `usize` (!?)");
-    if size_immediate_elements_usize > immediates_data.len() - values_offset_usize {
-        return Err(ImmediateUploadError::ValueEndIndexOverrun {
-            start_index: values_offset,
-            count: size_immediate_elements,
-            data_size: immediates_data.len(),
-        }
-        .into());
+    if !size_bytes.is_multiple_of(wgt::IMMEDIATE_DATA_ALIGNMENT as usize) {
+        return Err(ImmediateUploadError::SizeUnaligned(size_bytes));
     }
 
-    // NOTE: These additions are will not overflow, because we've validated the range above.
-    let values_end_offset = values_offset_usize + size_immediate_elements_usize;
-    let data_slice = &immediates_data[(values_offset_usize)..values_end_offset];
-
-    f(data_slice);
-
-    unsafe {
-        state
-            .base
-            .raw_encoder
-            .set_immediates(pipeline_layout.raw(), offset, data_slice)
-    }
     Ok(())
 }
 
@@ -306,6 +320,8 @@ where
         state.base.raw_encoder,
         query_index,
         pending_query_resets,
+        state.base.snatch_guard,
+        state.base.query_set_writes,
     )?;
     Ok(())
 }

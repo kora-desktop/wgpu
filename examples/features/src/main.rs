@@ -45,6 +45,12 @@ const EXAMPLES: &[ExampleDesc] = &[
         webgpu: true,
     },
     ExampleDesc {
+        name: "error_scope",
+        function: wgpu_examples::error_scope::main,
+        webgl: true,
+        webgpu: true,
+    },
+    ExampleDesc {
         name: "hello_synchronization",
         function: wgpu_examples::hello_synchronization::main,
         webgl: false, // No canvas for WebGL
@@ -157,6 +163,12 @@ const EXAMPLES: &[ExampleDesc] = &[
         function: wgpu_examples::water::main,
         webgl: false, // No RODS
         webgpu: true,
+    },
+    ExampleDesc {
+        name: "ray_aabb_compute",
+        function: wgpu_examples::ray_aabb_compute::main,
+        webgl: false,
+        webgpu: false,
     },
     ExampleDesc {
         name: "ray_cube_compute",

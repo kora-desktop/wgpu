@@ -1,7 +1,7 @@
 use wgpu::util::DeviceExt;
 use wgpu_test::{
-    gpu_test, image::ReadbackBuffers, GpuTestConfiguration, GpuTestInitializer, TestParameters,
-    TestingContext,
+    apply, gpu_test, image::ReadbackBuffers, GpuTestConfiguration, GpuTestInitializer,
+    TestParameters, TestingContext,
 };
 
 pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
@@ -27,7 +27,7 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
 /// bottom right: Fragment Shader / Immediate data
 ///
 /// We then validate the data is correct from every position.
-#[gpu_test]
+#[apply(gpu_test!)]
 static MULTI_STAGE_DATA_BINDING: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -138,6 +138,7 @@ async fn multi_stage_data_binding_test(ctx: TestingContext) {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
 
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());

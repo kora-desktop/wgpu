@@ -63,23 +63,25 @@ pub use LockState as RankData;
 
 /// A `Mutex` instrumented for deadlock prevention.
 ///
-/// This is just a wrapper around a [`parking_lot::Mutex`], along with
+/// This is just a wrapper around a [`wgpu_sync::Mutex`], along with
 /// its rank in the `wgpu_core` lock ordering.
 ///
 /// For details, see [the module documentation][self].
 pub struct Mutex<T> {
-    inner: parking_lot::Mutex<T>,
+    inner: wgpu_sync::Mutex<T>,
     rank: LockRank,
 }
 
 /// A guard produced by locking [`Mutex`].
 ///
-/// This is just a wrapper around a [`parking_lot::MutexGuard`], along
+/// This is just a wrapper around a [`wgpu_sync::MutexGuard`], along
 /// with the state needed to track lock acquisition.
 ///
 /// For details, see [the module documentation][self].
 pub struct MutexGuard<'a, T> {
-    inner: parking_lot::MutexGuard<'a, T>,
+    inner: wgpu_sync::MutexGuard<'a, T>,
+    // Never read, but `Drop` has important side effects.
+    #[cfg_attr(all(wgpu_validate_locks, not(miri)), expect(unused))]
     saved: LockStateGuard,
 }
 
@@ -110,11 +112,11 @@ impl LockState {
 ///
 /// This type serves two purposes:
 ///
-/// - Operations like `RwLockWriteGuard::downgrade` would like to be able to
-///   destructure lock guards and reassemble their pieces into new guards, but
-///   if the guard type itself implements `Drop`, we can't destructure it
-///   without unsafe code or pointless `Option`s whose state is almost always
-///   statically known.
+/// - Operations would like to be able to destructure lock guards and
+///   reassemble their pieces into new guards, but if the guard type
+///   itself implements `Drop`, we can't destructure it without unsafe
+///   code or pointless `Option`s whose state is almost always statically
+///   known.
 ///
 /// - We can just implement `Drop` for this type once, and then use it in lock
 ///   guards, rather than implementing `Drop` separately for each guard type.
@@ -133,29 +135,32 @@ impl Drop for LockStateGuard {
 ///
 /// Return the `LockState` that must be restored when this thread is released.
 fn acquire(new_rank: LockRank, location: &'static Location<'static>) -> LockState {
-    let state = LOCK_STATE.get();
-    // Initially, it's fine to acquire any lock. So we only
-    // need to check when `last_acquired` is `Some`.
-    if let Some((ref last_rank, ref last_location)) = state.last_acquired {
-        assert!(
-            last_rank.followers.contains(new_rank.bit),
-            "Attempt to acquire nested mutexes in wrong order:\n\
-             last locked {:<35} at {}\n\
-             now locking {:<35} at {}\n\
-             Locking {} after locking {} is not permitted.",
-            last_rank.bit.member_name(),
-            last_location,
-            new_rank.bit.member_name(),
-            location,
-            new_rank.bit.member_name(),
-            last_rank.bit.member_name(),
-        );
-    }
-    LOCK_STATE.set(LockState {
-        last_acquired: Some((new_rank, location)),
-        depth: state.depth + 1,
+    let result = LOCK_STATE.try_with(|cell| {
+        let state = cell.get();
+        // Initially, it's fine to acquire any lock. So we only
+        // need to check when `last_acquired` is `Some`.
+        if let Some((ref last_rank, ref last_location)) = state.last_acquired {
+            assert!(
+                last_rank.followers.contains(new_rank.bit),
+                "Attempt to acquire nested mutexes in wrong order:\n\
+                 last locked {:<35} at {}\n\
+                 now locking {:<35} at {}\n\
+                 Locking {} after locking {} is not permitted.",
+                last_rank.bit.member_name(),
+                last_location,
+                new_rank.bit.member_name(),
+                location,
+                new_rank.bit.member_name(),
+                last_rank.bit.member_name(),
+            );
+        }
+        cell.set(LockState {
+            last_acquired: Some((new_rank, location)),
+            depth: state.depth + 1,
+        });
+        state
     });
-    state
+    result.unwrap_or(LockState::INITIAL)
 }
 
 /// Record the release of a lock whose saved state was `saved`.
@@ -163,23 +168,61 @@ fn acquire(new_rank: LockRank, location: &'static Location<'static>) -> LockStat
 /// Check that locks are being acquired in stacking order, and update the
 /// per-thread state accordingly.
 fn release(saved: LockState) {
-    let prior = LOCK_STATE.replace(saved);
+    let _ = LOCK_STATE.try_with(|cell| {
+        let saved_info = saved.last_acquired;
 
-    // Although Rust allows mutex guards to be dropped in any
-    // order, this analysis requires that locks be acquired and
-    // released in stack order: the next lock to be released must be
-    // the most recently acquired lock still held.
-    assert_eq!(
-        prior.depth,
-        saved.depth + 1,
-        "Lock not released in stacking order"
-    );
+        let prior = cell.replace(saved);
+
+        let (prior_rank, prior_location) = prior
+            .last_acquired
+            .expect("Releasing a lock, but no acquisition recorded");
+
+        // Although Rust allows mutex guards to be dropped in any
+        // order, this analysis requires that locks be acquired and
+        // released in stack order: the next lock to be released must be
+        // the most recently acquired lock still held.
+
+        match (saved.depth, saved_info) {
+            (saved_depth @ 0, None) => {
+                assert_eq!(
+                    prior.depth,
+                    saved_depth + 1,
+                    "Lock not released in stacking order\n\
+                released {:<35} locked at {:?}\n\
+                when not expecting any locks to be held\n",
+                    prior_rank.bit.member_name(),
+                    prior_location,
+                );
+            }
+            (0, Some(_)) => {
+                panic!("Found previous lock acquisition information, but saved.depth = 0");
+            }
+            (saved_depth, Some((saved_rank, saved_location))) => {
+                assert_eq!(
+                    prior.depth,
+                    saved_depth + 1,
+                    "Lock not released in stacking order\n\
+                expecting release of {:<35} locked at {:?}\n\
+                but instead released {:<35} locked at {:?}\n",
+                    saved_rank.bit.member_name(),
+                    saved_location,
+                    prior_rank.bit.member_name(),
+                    prior_location,
+                );
+            }
+            (saved_depth, None) => {
+                panic!(
+                "Found saved.depth = {saved_depth}, but no previous lock acquisition information"
+            );
+            }
+        }
+    });
 }
 
 impl<T> Mutex<T> {
     pub fn new(rank: LockRank, value: T) -> Mutex<T> {
         Mutex {
-            inner: parking_lot::Mutex::new(value),
+            inner: wgpu_sync::Mutex::new(value),
             rank,
         }
     }
@@ -191,6 +234,10 @@ impl<T> Mutex<T> {
             inner: self.inner.lock(),
             saved: LockStateGuard(saved),
         }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.inner.into_inner()
     }
 }
 
@@ -216,41 +263,43 @@ impl<T: fmt::Debug> fmt::Debug for Mutex<T> {
 
 /// An `RwLock` instrumented for deadlock prevention.
 ///
-/// This is just a wrapper around a [`parking_lot::RwLock`], along with
+/// This is just a wrapper around a [`wgpu_sync::RwLock`], along with
 /// its rank in the `wgpu_core` lock ordering.
 ///
 /// For details, see [the module documentation][self].
 pub struct RwLock<T> {
-    inner: parking_lot::RwLock<T>,
+    inner: wgpu_sync::RwLock<T>,
     rank: LockRank,
 }
 
 /// A read guard produced by locking [`RwLock`] for reading.
 ///
-/// This is just a wrapper around a [`parking_lot::RwLockReadGuard`], along with
+/// This is just a wrapper around a [`wgpu_sync::RwLockReadGuard`], along with
 /// the state needed to track lock acquisition.
 ///
 /// For details, see [the module documentation][self].
 pub struct RwLockReadGuard<'a, T> {
-    inner: parking_lot::RwLockReadGuard<'a, T>,
+    inner: wgpu_sync::RwLockReadGuard<'a, T>,
     saved: LockStateGuard,
 }
 
 /// A write guard produced by locking [`RwLock`] for writing.
 ///
-/// This is just a wrapper around a [`parking_lot::RwLockWriteGuard`], along
+/// This is just a wrapper around a [`wgpu_sync::RwLockWriteGuard`], along
 /// with the state needed to track lock acquisition.
 ///
 /// For details, see [the module documentation][self].
 pub struct RwLockWriteGuard<'a, T> {
-    inner: parking_lot::RwLockWriteGuard<'a, T>,
+    inner: wgpu_sync::RwLockWriteGuard<'a, T>,
+    // Never read, but `Drop` has important side effects.
+    #[cfg_attr(all(wgpu_validate_locks, not(miri)), expect(unused))]
     saved: LockStateGuard,
 }
 
 impl<T> RwLock<T> {
     pub fn new(rank: LockRank, value: T) -> RwLock<T> {
         RwLock {
-            inner: parking_lot::RwLock::new(value),
+            inner: wgpu_sync::RwLock::new(value),
             rank,
         }
     }
@@ -281,6 +330,14 @@ impl<T> RwLock<T> {
         release(data);
         unsafe { self.inner.force_unlock_read() };
     }
+
+    /// Returns a reference to the underlying [`wgpu_sync::RwLock`].
+    ///
+    /// Marked as unsafe because it allows bypassing the rank system,
+    /// defeating the purpose of this type.
+    pub unsafe fn underlying(&self) -> &wgpu_sync::RwLock<T> {
+        &self.inner
+    }
 }
 
 impl<'a, T> RwLockReadGuard<'a, T> {
@@ -289,18 +346,13 @@ impl<'a, T> RwLockReadGuard<'a, T> {
     // Equivalent to std::mem::forget, but preserves the information about the lock
     // rank.
     pub fn forget(this: Self) -> RankData {
+        // Skip `Drop` for both the actual lock guard (`this.inner`) and the
+        // rank-checking state guard (`this.saved`)
+        let saved = core::mem::ManuallyDrop::new(this.saved);
         core::mem::forget(this.inner);
 
-        this.saved.0
-    }
-}
-
-impl<'a, T> RwLockWriteGuard<'a, T> {
-    pub fn downgrade(this: Self) -> RwLockReadGuard<'a, T> {
-        RwLockReadGuard {
-            inner: parking_lot::RwLockWriteGuard::downgrade(this.inner),
-            saved: this.saved,
-        }
+        // Return the `RankData` so the caller can pass it to `force_unlock_read`.
+        saved.0
     }
 }
 
@@ -332,80 +384,76 @@ impl<'a, T> ops::DerefMut for RwLockWriteGuard<'a, T> {
     }
 }
 
-/// Locks can be acquired in the order indicated by their ranks.
-#[test]
-fn permitted() {
-    use super::rank;
+#[cfg(test)]
+mod tests {
+    use super::Mutex;
+    use crate::lock::rank;
 
-    let lock1 = Mutex::new(rank::PAWN, ());
-    let lock2 = Mutex::new(rank::ROOK, ());
+    /// Locks can be acquired in the order indicated by their ranks.
+    #[test]
+    fn permitted() {
+        let lock1 = Mutex::new(rank::PAWN, ());
+        let lock2 = Mutex::new(rank::ROOK, ());
 
-    let _guard1 = lock1.lock();
-    let _guard2 = lock2.lock();
-}
+        let _guard1 = lock1.lock();
+        let _guard2 = lock2.lock();
+    }
 
-/// Locks can only be acquired in the order indicated by their ranks.
-#[test]
-#[should_panic(expected = "Locking pawn after locking rook")]
-fn forbidden_unrelated() {
-    use super::rank;
+    /// Locks can only be acquired in the order indicated by their ranks.
+    #[test]
+    #[should_panic(expected = "Locking pawn after locking rook")]
+    fn forbidden_unrelated() {
+        let lock1 = Mutex::new(rank::ROOK, ());
+        let lock2 = Mutex::new(rank::PAWN, ());
 
-    let lock1 = Mutex::new(rank::ROOK, ());
-    let lock2 = Mutex::new(rank::PAWN, ());
+        let _guard1 = lock1.lock();
+        let _guard2 = lock2.lock();
+    }
 
-    let _guard1 = lock1.lock();
-    let _guard2 = lock2.lock();
-}
+    /// Lock acquisitions can't skip ranks.
+    ///
+    /// These two locks *could* be acquired in this order, but only if other locks
+    /// are acquired in between them. Skipping ranks isn't allowed.
+    #[test]
+    #[should_panic(expected = "Locking knight after locking pawn")]
+    fn forbidden_skip() {
+        let lock1 = Mutex::new(rank::PAWN, ());
+        let lock2 = Mutex::new(rank::KNIGHT, ());
 
-/// Lock acquisitions can't skip ranks.
-///
-/// These two locks *could* be acquired in this order, but only if other locks
-/// are acquired in between them. Skipping ranks isn't allowed.
-#[test]
-#[should_panic(expected = "Locking knight after locking pawn")]
-fn forbidden_skip() {
-    use super::rank;
+        let _guard1 = lock1.lock();
+        let _guard2 = lock2.lock();
+    }
 
-    let lock1 = Mutex::new(rank::PAWN, ());
-    let lock2 = Mutex::new(rank::KNIGHT, ());
+    /// Locks can be acquired and released in a stack-like order.
+    #[test]
+    fn stack_like() {
+        let lock1 = Mutex::new(rank::PAWN, ());
+        let lock2 = Mutex::new(rank::ROOK, ());
+        let lock3 = Mutex::new(rank::BISHOP, ());
 
-    let _guard1 = lock1.lock();
-    let _guard2 = lock2.lock();
-}
+        let guard1 = lock1.lock();
+        let guard2 = lock2.lock();
+        drop(guard2);
 
-/// Locks can be acquired and released in a stack-like order.
-#[test]
-fn stack_like() {
-    use super::rank;
+        let guard3 = lock3.lock();
+        drop(guard3);
+        drop(guard1);
+    }
 
-    let lock1 = Mutex::new(rank::PAWN, ());
-    let lock2 = Mutex::new(rank::ROOK, ());
-    let lock3 = Mutex::new(rank::BISHOP, ());
+    /// Locks can only be acquired and released in a stack-like order.
+    #[test]
+    #[should_panic(expected = "Lock not released in stacking order")]
+    fn non_stack_like() {
+        let lock1 = Mutex::new(rank::PAWN, ());
+        let lock2 = Mutex::new(rank::ROOK, ());
 
-    let guard1 = lock1.lock();
-    let guard2 = lock2.lock();
-    drop(guard2);
+        let guard1 = lock1.lock();
+        let guard2 = lock2.lock();
 
-    let guard3 = lock3.lock();
-    drop(guard3);
-    drop(guard1);
-}
+        // Avoid a double panic from dropping this while unwinding due to the panic
+        // we're testing for.
+        core::mem::forget(guard2);
 
-/// Locks can only be acquired and released in a stack-like order.
-#[test]
-#[should_panic(expected = "Lock not released in stacking order")]
-fn non_stack_like() {
-    use super::rank;
-
-    let lock1 = Mutex::new(rank::PAWN, ());
-    let lock2 = Mutex::new(rank::ROOK, ());
-
-    let guard1 = lock1.lock();
-    let guard2 = lock2.lock();
-
-    // Avoid a double panic from dropping this while unwinding due to the panic
-    // we're testing for.
-    core::mem::forget(guard2);
-
-    drop(guard1);
+        drop(guard1);
+    }
 }

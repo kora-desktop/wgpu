@@ -1,15 +1,18 @@
 use wgpu::*;
-use wgpu_test::{gpu_test, FailureCase, GpuTestConfiguration, GpuTestInitializer, TestParameters};
+use wgpu_test::{
+    apply, gpu_test, FailureCase, GpuTestConfiguration, GpuTestInitializer, TestParameters,
+};
 
 pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
     vec.extend([
         STENCIL_ONLY_VIEW_CREATION,
         DEPTH_ONLY_VIEW_CREATION,
         SHARED_USAGE_VIEW_CREATION,
+        COPY_ONLY_VIEW_CREATION,
     ]);
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static STENCIL_ONLY_VIEW_CREATION: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -34,6 +37,7 @@ static STENCIL_ONLY_VIEW_CREATION: GpuTestConfiguration = GpuTestConfiguration::
                     | TextureUsages::COPY_SRC
                     | TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let _view = texture.create_view(&TextureViewDescriptor {
                 aspect: TextureAspect::StencilOnly,
@@ -42,7 +46,7 @@ static STENCIL_ONLY_VIEW_CREATION: GpuTestConfiguration = GpuTestConfiguration::
         }
     });
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static DEPTH_ONLY_VIEW_CREATION: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().enable_noop())
     .run_async(|ctx| async move {
@@ -66,6 +70,7 @@ static DEPTH_ONLY_VIEW_CREATION: GpuTestConfiguration = GpuTestConfiguration::ne
                     | TextureUsages::COPY_SRC
                     | TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let _view = texture.create_view(&TextureViewDescriptor {
                 aspect: TextureAspect::DepthOnly,
@@ -74,7 +79,7 @@ static DEPTH_ONLY_VIEW_CREATION: GpuTestConfiguration = GpuTestConfiguration::ne
         }
     });
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static SHARED_USAGE_VIEW_CREATION: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
         TestParameters::default()
@@ -101,6 +106,7 @@ static SHARED_USAGE_VIEW_CREATION: GpuTestConfiguration = GpuTestConfiguration::
                     | TextureUsages::TEXTURE_BINDING
                     | TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[TextureFormat::Rgba8UnormSrgb],
+                texture_binding_view_dimension: None,
             });
             let _view = texture.create_view(&TextureViewDescriptor {
                 aspect: TextureAspect::All,
@@ -112,5 +118,37 @@ static SHARED_USAGE_VIEW_CREATION: GpuTestConfiguration = GpuTestConfiguration::
                 ),
                 ..Default::default()
             });
+        }
+    });
+
+#[apply(gpu_test!)]
+static COPY_ONLY_VIEW_CREATION: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(TestParameters::default().enable_noop())
+    .run_async(|ctx| async move {
+        // Regression test for https://github.com/gfx-rs/wgpu/issues/10200: a texture whose
+        // only usages are copies still has to be viewable.
+        for format in [TextureFormat::Rgba8Unorm, TextureFormat::Rgba8Snorm] {
+            for usage in [
+                TextureUsages::COPY_DST,
+                TextureUsages::COPY_SRC,
+                TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+            ] {
+                let texture = ctx.device.create_texture(&TextureDescriptor {
+                    label: None,
+                    size: Extent3d {
+                        width: 256,
+                        height: 256,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let _view = texture.create_view(&TextureViewDescriptor::default());
+            }
         }
     });

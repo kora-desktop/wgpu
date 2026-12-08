@@ -1,7 +1,6 @@
 [package]
 name = "wgpu-hal"
 version.workspace = true
-authors.workspace = true
 edition.workspace = true
 description = "Hardware abstraction layer for wgpu, the cross-platform, safe, pure-rust graphics API"
 homepage.workspace = true
@@ -34,15 +33,16 @@ targets = [
 ignored = ["cfg_aliases"]
 
 [lints.rust]
+missing_debug_implementations = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(feature, values("cargo-clippy"))', # objc's `msg_send` macro injects this in our code https://github.com/SSheldon/rust-objc/issues/125
-    'cfg(web_sys_unstable_apis)',           # web-sys uses this
+    'cfg(web_sys_unstable_apis)', # web-sys uses this
+    'cfg(windows_angle)',
 ] }
 
 [lib]
 
 [features]
-
 ########################
 ### Backend Features ###
 ########################
@@ -58,7 +58,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 # wgpu-core's features are defined to enable the backends on their "default" platforms. For example we
 # exclude the Vulkan backend on MacOS unless a separate feature `vulkan-portability` is enabled. In response
 # to these features, it enables features of platform specific crates. For example, the `vulkan` feature in wgpu-core
-# enables the `vulkan` feature in `wgpu-core-deps-windows-linux-android` which in turn enables the
+# enables the `vulkan` feature in `wgpu-core-deps-linux-android-bsd` which in turn enables the
 # `vulkan` feature in `wgpu-hal` _only_ on those platforms. If you enable the `vulkan-portability` feature, it
 # will enable the `vulkan` feature in `wgpu-core-deps-apple`. The only way to do this is unfortunately to have
 # a separate crate for each platform category that participates in the feature unification.
@@ -73,86 +73,98 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 metal = [
     # Metal is only available on Apple platforms, therefore request MSL output also only if we target an Apple platform.
     "naga/msl-out",
+    "wgpu-sync/std", # Required for send/sync
     "dep:arrayvec",
     "dep:block2",
     "dep:bytemuck",
-    "dep:hashbrown",
-    "dep:libc",
+    "dep:libloading",
     "dep:objc2",
     "dep:objc2-core-foundation",
+    "dep:objc2-core-graphics",
     "dep:objc2-foundation",
     "dep:objc2-metal",
     "dep:objc2-quartz-core",
-    "dep:parking_lot",
     "dep:profiling",
     "dep:smallvec",
     "dep:raw-window-metal",
 ]
 vulkan = [
     "naga/spv-out",
+    "wgpu-sync/std", # Required for send/sync
     "dep:android_system_properties",
     "dep:arrayvec",
     "dep:ash",
     "dep:bytemuck",
-    "dep:gpu-descriptor",
-    "dep:hashbrown",
     "dep:libc",
     "dep:libloading",
     "dep:ordered-float",
-    "dep:parking_lot",
     "dep:profiling",
     "dep:raw-window-metal",
+    "dep:scopeguard",
     "dep:smallvec",
     "dep:windows",
+    "dep:windows-core",
     "gpu-allocator/vulkan",
     "windows/Win32",
+    "windows/Win32_Devices_Display",
+    "windows/Win32_Foundation",
+    "windows/Win32_Graphics_Dxgi",
+    "windows/Win32_Graphics_Dxgi_Common",
+    "windows/Win32_Graphics_Gdi",
+    "windows/Win32_Graphics_Direct3D",
+    "windows/Win32_Graphics_Direct3D12",
+    "windows/Win32_Graphics_DirectComposition",
+    "windows/Win32_Security",
+    "windows/Win32_System_Threading",
+    "windows/Win32_UI_WindowsAndMessaging",
 ]
 gles = [
-    "naga/glsl-out",
     "dep:arrayvec",
     "dep:bytemuck",
     "dep:glow",
     "dep:glutin_wgl_sys",
-    "dep:hashbrown",
     "dep:js-sys",
     "dep:khronos-egl",
-    "dep:wayland-sys",
     "dep:libloading",
     "dep:ndk-sys",
     "dep:objc2",
-    "dep:parking_lot",
     "dep:profiling",
     "dep:wasm-bindgen",
+    "dep:wayland-sys",
     "dep:web-sys",
+    "dep:windows-result",
+    "naga/glsl-out",
+    "wgpu-sync/std", # Required for send/sync
     "wgpu-types/web",
-    "windows/Win32_Graphics_OpenGL",
+    "windows-result/std", # Need to enable this for the `Error` impl on `windows_result::Error` to work.
     "windows/Win32_Graphics_Gdi",
+    "windows/Win32_Graphics_OpenGL",
     "windows/Win32_System_LibraryLoader",
     "windows/Win32_UI_WindowsAndMessaging",
 ]
 ## Enables the DX12 backend when targeting Windows.
 dx12 = [
-    "naga/hlsl-out",
     "dep:arrayvec",
     "dep:bit-set",
     "dep:bytemuck",
-    "dep:hashbrown",
+    "dep:gpu-allocator",
     "dep:libloading",
     "dep:ordered-float",
-    "dep:once_cell",
-    "dep:parking_lot",
     "dep:profiling",
     "dep:range-alloc",
     "dep:windows-core",
-    "dep:gpu-allocator",
     "gpu-allocator/d3d12",
+    "naga/hlsl-out",
+    "wgpu-sync/std", # Required for send/sync
     "windows/Win32_Devices_DeviceAndDriverInstallation",
-    "windows/Win32_Graphics_Direct3D_Fxc",
+    "windows/Win32_Devices_Display",
     "windows/Win32_Graphics_Direct3D_Dxc",
+    "windows/Win32_Graphics_Direct3D_Fxc",
     "windows/Win32_Graphics_Direct3D",
     "windows/Win32_Graphics_Direct3D12",
     "windows/Win32_Graphics_DirectComposition",
     "windows/Win32_Graphics_Dxgi_Common",
+    "windows/Win32_Graphics_Gdi",
     "windows/Win32_Security",
     "windows/Win32_System_Diagnostics_Debug",
     "windows/Win32_System_Kernel",
@@ -170,7 +182,7 @@ renderdoc = ["dep:libloading", "dep:renderdoc-sys"]
 fragile-send-sync-non-atomic-wasm = [
     "wgpu-types/fragile-send-sync-non-atomic-wasm",
 ]
-portable-atomic = ["dep:portable-atomic", "dep:portable-atomic-util"]
+portable-atomic = ["wgpu-sync/portable-atomic"]
 
 ###################################
 ### Internal Debugging Features ###
@@ -179,13 +191,16 @@ portable-atomic = ["dep:portable-atomic", "dep:portable-atomic-util"]
 # Panic when running into a device lost error (for debugging purposes).
 # Only affects the d3d12 and vulkan backends.
 device_lost_panic = []
-# Panic when running into an internal error other than out-of-memory and device lost
-# (for debugging purposes).
-#
-# Only affects the d3d12 and vulkan backends.
+# Panic on unexpected errors (does _not_ include out-of-memory errors or device
+# loss) from platform APIs, for debugging purposes. Such errors likely indicate
+# bug(s) in wgpu, platform components, or drivers. Despite the name, this is not
+# related to the spec's `GPUInternalError`. Only affects the d3d12 and vulkan
+# backends.
 internal_error_panic = []
 # Tracks validation errors in a `VALIDATION_CANARY` static.
-validation_canary = ["dep:parking_lot"]
+validation_canary = [
+    "wgpu-sync/std", # Required for send/sync
+]
 
 [[example]]
 name = "halmark"
@@ -201,22 +216,25 @@ required-features = ["gles"]
 [dependencies]
 naga.workspace = true
 wgpu-naga-bridge.workspace = true
+naga-types = { workspace = true }
+wgpu-sync = { workspace = true, default-features = false }
 wgpu-types = { workspace = true, default-features = false }
 
 # Dependencies in the lib and empty backend
 bitflags.workspace = true
 cfg-if.workspace = true
 log = { workspace = true }
-parking_lot = { workspace = true, optional = true }
 raw-window-handle.workspace = true
 thiserror.workspace = true
 
 # Target agnostic dependencies used only in backends.
 arrayvec = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true, features = ["derive"] }
-hashbrown = { workspace = true, optional = true }
+hashbrown = { workspace = true }
 ordered-float = { workspace = true, optional = true }
 profiling = { workspace = true, optional = true, default-features = false }
+scopeguard = { workspace = true, optional = true }
+static_assertions = { workspace = true }
 
 # Backend: GLES
 glow = { workspace = true, optional = true }
@@ -225,12 +243,11 @@ glow = { workspace = true, optional = true }
 ### Platform: Native ###
 ########################
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 # Backend: Vulkan and Dx12
 gpu-allocator = { workspace = true, optional = true }
 # Backend: Vulkan
 ash = { workspace = true, optional = true }
-gpu-descriptor = { workspace = true, optional = true }
 smallvec = { workspace = true, optional = true, features = ["union"] }
 # Backend: GLES
 khronos-egl = { workspace = true, features = ["dynamic"], optional = true }
@@ -251,6 +268,10 @@ wayland-sys = { version = "0.31.3", features = [
     "egl",
 ], optional = true }
 
+## Support creating textures from DRM display/window handles.
+[target.'cfg(all(unix, not(target_vendor = "apple"), not(target_family = "wasm")))'.dependencies]
+drm = { version = "0.15", optional = true }
+
 #########################
 ### Platform: Windows ###
 #########################
@@ -259,10 +280,10 @@ wayland-sys = { version = "0.31.3", features = [
 # Backend: Dx12 and GLES
 windows = { workspace = true, optional = true }
 windows-core = { workspace = true, optional = true }
+windows-result = { workspace = true, optional = true }
 # Backend: Dx12
 bit-set = { workspace = true, optional = true }
 range-alloc = { workspace = true, optional = true }
-once_cell = { workspace = true, optional = true }
 # backend: GLES
 glutin_wgl_sys = { workspace = true, optional = true }
 
@@ -284,6 +305,7 @@ block2 = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }
 objc2 = { workspace = true, optional = true }
 objc2-core-foundation = { workspace = true, optional = true }
+objc2-core-graphics = { workspace = true, optional = true }
 objc2-foundation = { workspace = true, optional = true }
 objc2-metal = { workspace = true, optional = true }
 objc2-quartz-core = { workspace = true, optional = true }
@@ -303,7 +325,7 @@ ndk-sys = { workspace = true, optional = true }
 ### Platform: Webassembly ###
 #############################
 
-[target.'cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))'.dependencies]
+[target.'cfg(all(target_family = "wasm", not(target_os = "emscripten")))'.dependencies]
 # Backend: GLES
 wasm-bindgen = { workspace = true, optional = true }
 web-sys = { workspace = true, optional = true, features = [
@@ -312,6 +334,7 @@ web-sys = { workspace = true, optional = true, features = [
     "HtmlCanvasElement",
     "WebGl2RenderingContext",
     "OffscreenCanvas",
+    "VideoFrame",
 ] }
 js-sys = { workspace = true, optional = true, default-features = true }
 
@@ -328,24 +351,16 @@ khronos-egl = { workspace = true, optional = true, features = [
 # Note: it's unused by emscripten, but we keep it to have single code base in egl.rs
 libloading = { workspace = true, optional = true }
 
-[target.'cfg(any(not(target_has_atomic = "64"), not(target_has_atomic = "ptr")))'.dependencies]
-portable-atomic = { workspace = true, optional = true }
-
-[target.'cfg(not(target_has_atomic = "ptr"))'.dependencies]
-portable-atomic-util = { workspace = true, features = [
-    "alloc",
-], optional = true }
+### Platform: Windows + MacOS + Linux for "raw-gles" example ###
+[target.'cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "visionos", target_env = "ohos")))'.dev-dependencies]
+glutin-winit = { workspace = true, features = ["egl", "wgl", "wayland", "x11"] }
+glutin = { workspace = true, features = ["egl", "wgl", "wayland", "x11"] }
 
 [build-dependencies]
 cfg_aliases.workspace = true
 
 [dev-dependencies]
 env_logger.workspace = true
-glam.workspace = true                                            # for ray-traced-triangle example
+glam.workspace = true # for ray-traced-triangle example
 naga = { workspace = true, features = ["wgsl-in", "termcolor"] }
-winit.workspace = true                                           # for "halmark" example
-
-### Platform: Windows + MacOS + Linux for "raw-gles" example ###
-[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "visionos", target_env = "ohos")))'.dev-dependencies]
-glutin-winit = { workspace = true, features = ["egl", "wgl", "wayland", "x11"] }
-glutin = { workspace = true, features = ["egl", "wgl", "wayland", "x11"] }
+winit.workspace = true # for "halmark" example

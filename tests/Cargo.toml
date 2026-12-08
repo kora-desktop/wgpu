@@ -1,7 +1,6 @@
 [package]
 name = "wgpu-test"
 version.workspace = true
-authors.workspace = true
 edition.workspace = true
 description = "common code for wgpu tests"
 homepage.workspace = true
@@ -31,8 +30,13 @@ harness = true
 name = "wgpu-validation"
 harness = true
 
+[[test]]
+name = "wgpu_surface"
+harness = false
+
 [features]
 webgl = ["wgpu/webgl"]
+exhaust = ["wgpu/exhaust"]
 # This feature is not actually used by this package, but it being present somewhere in the workspace
 # allows us to force the build to have profiling code enabled so we can test that configuration.
 test-build-with-profiling = ["profiling/type-check"]
@@ -42,10 +46,12 @@ test-build-with-profiling = ["profiling/type-check"]
 # dev-dependencies will make the dependency graph just a bit shallower, and makes
 # `cargo clippy -- -Wunused-crate-dependencies` give fewer false positives.
 [dependencies]
-wgpu = { workspace = true, features = ["noop"] }
-wgpu-core = { workspace = true, features = ["trace"] }
-wgpu-hal = { workspace = true, features = ["validation_canary"] }
-wgpu-macros.workspace = true
+# Passthrough backend uses as_hal for the GLES backend, and there's not a great way to cfg-gate that.
+# These are all enabled for any testing on CI anyway, and won't do anything if no devices are detected.
+wgpu = { workspace = true, features = ["noop", "gles", "webgl", "angle", "counters", "glsl"] }
+wgpu-core = { workspace = true, default-features = true, features = ["trace"] }
+wgpu-hal = { workspace = true, default-features = true, features = ["validation_canary"] }
+wgpu-sync.workspace = true
 wgpu-types.workspace = true
 naga = { workspace = true, features = [
     "spv-out",
@@ -60,10 +66,13 @@ arrayvec.workspace = true
 bitflags.workspace = true
 bytemuck.workspace = true
 cfg-if.workspace = true
-ctor.workspace = true
+exhaust.workspace = true
 futures-lite.workspace = true
 libtest-mimic.workspace = true
+macro_rules_attribute.workspace = true
 log.workspace = true
+parking_lot = { workspace = true, features = ["deadlock_detection"] }
+paste.workspace = true
 png.workspace = true
 pollster.workspace = true
 profiling.workspace = true
@@ -72,22 +81,20 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+winit.workspace = true
 approx.workspace = true
 glam.workspace = true
 half = { workspace = true, features = ["bytemuck", "std"] }
 itertools.workspace = true
 image.workspace = true
 nanorand.workspace = true
-parking_lot.workspace = true
 strum = { workspace = true, features = ["derive"] }
 trybuild.workspace = true
 
 # Non-Webassembly
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# Cargo-metadata doesn't compile on wasm due to old cargo-util-schemas dependency.
-cargo_metadata.workspace = true
 env_logger.workspace = true
-parking_lot = { workspace = true, features = ["deadlock_detection"] }
+ureq.workspace = true
 
 [target.'cfg(not(any(target_arch = "wasm32", miri)))'.dependencies]
 nv-flip.workspace = true
@@ -96,6 +103,7 @@ nv-flip.workspace = true
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_log.workspace = true
 wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
 web-sys = { workspace = true }
 
 # Webassembly Dev Dependencies
@@ -103,10 +111,31 @@ web-sys = { workspace = true }
 image.workspace = true
 js-sys.workspace = true
 wasm-bindgen-futures.workspace = true
-wasm-bindgen-test.workspace = true
 wasm-bindgen.workspace = true
-web-sys = { workspace = true, features = ["CanvasRenderingContext2d", "Blob"] }
+web-sys = { workspace = true, features = [
+    "CanvasRenderingContext2d",
+    "Blob",
+    "OffscreenCanvas",
+    "OffscreenCanvasRenderingContext2d",
+] }
+
+# Non-Webassembly Dev Dependencies
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Cargo-metadata doesn't compile on wasm due to old cargo-util-schemas dependency.
+cargo_metadata.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
 
 [lints.clippy]
 bool_assert_comparison = "allow"
 disallowed_types = "allow"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(wasm_test)'] }

@@ -7,19 +7,19 @@ const Foo_1: bool = true;
 
 var<workgroup> wg: array<f32, 10>;
 var<workgroup> at_1: atomic<u32>;
-@group(0) @binding(1) 
+@group(0) @binding(1)
 var<storage, read_write> alignment: FooStruct;
-@group(0) @binding(2) 
+@group(0) @binding(2)
 var<storage> dummy: array<vec2<f32>>;
-@group(0) @binding(3) 
+@group(0) @binding(3)
 var<uniform> float_vecs: array<vec4<f32>, 20>;
-@group(0) @binding(4) 
+@group(0) @binding(4)
 var<uniform> global_vec: vec3<f32>;
-@group(0) @binding(5) 
+@group(0) @binding(5)
 var<uniform> global_mat: mat3x2<f32>;
-@group(0) @binding(6) 
+@group(0) @binding(6)
 var<uniform> global_nested_arrays_of_matrices_2x4_: array<array<mat2x4<f32>, 2>, 2>;
-@group(0) @binding(7) 
+@group(0) @binding(7)
 var<uniform> global_nested_arrays_of_matrices_4x2_: array<array<mat4x2<f32>, 2>, 2>;
 
 fn test_msl_packed_vec3_as_arg(arg: vec3<f32>) {
@@ -38,6 +38,7 @@ fn test_msl_packed_vec3_() {
     let l0_ = data.v3_;
     let l1_ = data.v3_.zx;
     test_msl_packed_vec3_as_arg(data.v3_);
+    let bc = bitcast<vec3<u32>>(data.v3_);
     let mvm0_ = (data.v3_ * mat3x3<f32>());
     let mvm1_ = (mat3x3<f32>() * data.v3_);
     let svm0_ = (data.v3_ * 2f);
@@ -45,7 +46,7 @@ fn test_msl_packed_vec3_() {
     return;
 }
 
-@compute @workgroup_size(1, 1, 1) 
+@compute @workgroup_size(1, 1, 1)
 fn main() {
     var Foo: f32 = 1f;
     var at: bool = true;

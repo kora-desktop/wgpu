@@ -9,18 +9,17 @@ When this texture is presented, we remove it from the device tracker as well as
 extract it from the hub.
 !*/
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::mem::ManuallyDrop;
 
 #[cfg(feature = "trace")]
 use crate::device::trace::{Action, IntoTrace};
 use crate::{
     conv,
-    device::{Device, DeviceError, MissingDownlevelFlags, WaitIdleError},
-    global::Global,
-    hal_label, id,
+    device::{queue::Queue, Device, DeviceError, MissingDownlevelFlags, WaitIdleError},
+    hal_label,
     instance::Surface,
-    resource,
+    resource::{self, Labeled},
 };
 
 use thiserror::Error;
@@ -49,6 +48,8 @@ pub enum SurfaceError {
     Device(#[from] DeviceError),
     #[error("Surface image is already acquired")]
     AlreadyAcquired,
+    #[error("No surface image is currently acquired to present")]
+    NothingToPresent,
     #[error("Texture has been destroyed")]
     TextureDestroyed,
 }
@@ -60,6 +61,7 @@ impl WebGpuError for SurfaceError {
             Self::Invalid
             | Self::NotConfigured
             | Self::AlreadyAcquired
+            | Self::NothingToPresent
             | Self::TextureDestroyed => ErrorType::Validation,
         }
     }
@@ -76,7 +78,7 @@ pub enum ConfigureSurfaceError {
     InvalidViewFormat(wgt::TextureFormat, wgt::TextureFormat),
     #[error(transparent)]
     MissingDownlevelFlags(#[from] MissingDownlevelFlags),
-    #[error("`SurfaceOutput` must be dropped before a new `Surface` is made")]
+    #[error("The `SurfaceOutput` returned by `get_current_texture` must be dropped before re-configuring via `configure` or  retrieving a new texture via `get_current_texture`.")]
     PreviousOutputExists,
     #[error("Failed to wait for GPU to come idle before reconfiguring the Surface")]
     GpuWaitTimeout,
@@ -94,6 +96,12 @@ pub enum ConfigureSurfaceError {
     UnsupportedFormat {
         requested: wgt::TextureFormat,
         available: Vec<wgt::TextureFormat>,
+    },
+    #[error("Requested color space {requested:?} is not in the list of color spaces supported for format {format:?}: {available:?}")]
+    UnsupportedColorSpace {
+        requested: wgt::SurfaceColorSpace,
+        format: wgt::TextureFormat,
+        available: wgt::SurfaceColorSpaces,
     },
     #[error("Requested present mode {requested:?} is not in the list of supported present modes: {available:?}")]
     UnsupportedPresentMode {
@@ -135,6 +143,7 @@ impl WebGpuError for ConfigureSurfaceError {
             | Self::TooLarge { .. }
             | Self::UnsupportedQueueFamily
             | Self::UnsupportedFormat { .. }
+            | Self::UnsupportedColorSpace { .. }
             | Self::UnsupportedPresentMode { .. }
             | Self::UnsupportedAlphaMode { .. }
             | Self::UnsupportedUsage { .. } => ErrorType::Validation,
@@ -142,17 +151,31 @@ impl WebGpuError for ConfigureSurfaceError {
     }
 }
 
-pub type ResolvedSurfaceOutput = SurfaceOutput<Arc<resource::Texture>>;
-
 #[repr(C)]
 #[derive(Debug)]
-pub struct SurfaceOutput<T = id::TextureId> {
+pub struct SurfaceOutput<T = Arc<resource::Texture>> {
     pub status: Status,
     pub texture: Option<T>,
 }
 
 impl Surface {
-    pub fn get_current_texture(&self) -> Result<ResolvedSurfaceOutput, SurfaceError> {
+    pub fn get_current_texture(self: &Arc<Self>) -> Result<SurfaceOutput, SurfaceError> {
+        let output = self.get_current_texture_inner();
+        #[cfg(feature = "trace")]
+        if let Some(present) = self.presentation.lock().as_ref() {
+            if let Some(ref mut trace) = *present.device.trace.lock() {
+                if let Some(texture) = present.acquired_texture.as_ref() {
+                    trace.add(Action::GetSurfaceTexture {
+                        id: texture.to_trace(),
+                        parent: self.to_trace(),
+                    });
+                }
+            }
+        }
+        output
+    }
+
+    pub(crate) fn get_current_texture_inner(&self) -> Result<SurfaceOutput, SurfaceError> {
         profiling::scope!("Surface::get_current_texture");
 
         let (device, config) = if let Some(ref present) = *self.presentation.lock() {
@@ -162,18 +185,14 @@ impl Surface {
             return Err(SurfaceError::NotConfigured);
         };
 
-        let fence = device.fence.read();
-
         let suf = self.raw(device.backend()).unwrap();
         let (texture, status) = match unsafe {
             suf.acquire_texture(
                 Some(core::time::Duration::from_millis(FRAME_TIMEOUT_MS as u64)),
-                fence.as_ref(),
+                device.fence.as_ref(),
             )
         } {
             Ok(ast) => {
-                drop(fence);
-
                 let texture_desc = wgt::TextureDescriptor {
                     label: hal_label(
                         Some(alloc::borrow::Cow::Borrowed("<Surface Texture>")),
@@ -188,6 +207,7 @@ impl Surface {
                     mip_level_count: 1,
                     format: config.format,
                     dimension: wgt::TextureDimension::D2,
+                    texture_binding_view_dimension: None,
                     usage: config.usage,
                     view_formats: config.view_formats,
                 };
@@ -210,6 +230,7 @@ impl Surface {
                     dimension: wgt::TextureViewDimension::D2,
                     usage: wgt::TextureUses::COLOR_TARGET,
                     range: wgt::ImageSubresourceRange::default(),
+                    swizzle: wgt::TextureComponentSwizzle::default(),
                 };
                 let clear_view = unsafe {
                     device
@@ -230,6 +251,7 @@ impl Surface {
                         clear_view: ManuallyDrop::new(clear_view),
                     },
                     true,
+                    None,
                 );
 
                 let texture = Arc::new(texture);
@@ -270,39 +292,126 @@ impl Surface {
             ),
         };
 
-        Ok(ResolvedSurfaceOutput { status, texture })
+        Ok(SurfaceOutput { status, texture })
     }
 
-    pub fn present(&self) -> Result<Status, SurfaceError> {
+    pub fn present(self: &Arc<Self>) -> Result<Status, SurfaceError> {
+        self.present_with_damage(&[])
+    }
+
+    pub fn present_with_damage(
+        self: &Arc<Self>,
+        damage_rects: &[wgt::Rect<u32>],
+    ) -> Result<Status, SurfaceError> {
+        #[cfg(feature = "trace")]
+        if let Some(present) = self.presentation.lock().as_ref() {
+            if let Some(ref mut trace) = *present.device.trace.lock() {
+                trace.add(Action::Present(self.to_trace()));
+            }
+        }
+        self.present_inner(damage_rects)
+    }
+
+    pub(crate) fn present_inner(
+        &self,
+        damage_rects: &[wgt::Rect<u32>],
+    ) -> Result<Status, SurfaceError> {
         profiling::scope!("Surface::present");
 
-        let mut presentation = self.presentation.lock();
-        let present = match presentation.as_mut() {
+        let presentation = self.presentation.lock();
+        let present = match presentation.as_ref() {
             Some(present) => present,
             None => return Err(SurfaceError::NotConfigured),
         };
 
-        let device = &present.device;
+        present.device.check_is_valid()?;
+        let queue = present
+            .device
+            .get_queue()
+            .ok_or(SurfaceError::Device(DeviceError::Lost))?;
+        drop(presentation);
 
-        device.check_is_valid()?;
-        let queue = device.get_queue().unwrap();
+        queue.present_with_damage(self, damage_rects)
+    }
+}
 
-        let texture = present
-            .acquired_texture
-            .take()
-            .ok_or(SurfaceError::AlreadyAcquired)?;
+impl Queue {
+    pub fn present(&self, surface: &Surface) -> Result<Status, SurfaceError> {
+        self.present_with_damage(surface, &[])
+    }
+
+    pub fn present_with_damage(
+        &self,
+        surface: &Surface,
+        damage_rects: &[wgt::Rect<u32>],
+    ) -> Result<Status, SurfaceError> {
+        profiling::scope!("Queue::present");
+
+        let (texture, damage_rects) = {
+            let mut presentation = surface.presentation.lock();
+            let present = match presentation.as_mut() {
+                Some(present) => present,
+                None => return Err(SurfaceError::NotConfigured),
+            };
+
+            let device = &self.device;
+
+            // Check the surface is configured for this device.
+            if !Arc::ptr_eq(&present.device, device) {
+                return Err(SurfaceError::Device(DeviceError::DeviceMismatch(Box::new(
+                    crate::device::DeviceMismatch {
+                        res: self.error_ident(),
+                        res_device: device.error_ident(),
+                        target: None,
+                        target_device: present.device.error_ident(),
+                    },
+                ))));
+            }
+
+            let texture = present
+                .acquired_texture
+                .take()
+                .ok_or(SurfaceError::NothingToPresent)?;
+
+            // hal requires damage rects to be non-empty and within the surface.
+            let surface_rect = wgt::Rect {
+                x: 0,
+                y: 0,
+                w: present.config.width,
+                h: present.config.height,
+            };
+            let damage_rects = damage_rects
+                .iter()
+                .filter_map(|rect| rect.intersect(&surface_rect))
+                .collect::<Vec<_>>();
+
+            (texture, damage_rects)
+        };
+
+        // If the texture was never rendered to, clear it and transition to
+        // PRESENT state before presenting.
+        // Fixes <https://github.com/gfx-rs/wgpu/issues/6748>
+        self.prepare_surface_texture_for_present(&texture)?;
+
+        let device = &self.device;
 
         let mut exclusive_snatch_guard = device.snatchable_lock.write();
-        let inner = texture.inner.snatch(&mut exclusive_snatch_guard);
+        let inner = texture
+            .state()
+            .ok()
+            .and_then(|state| state.inner.snatch(&mut exclusive_snatch_guard));
         drop(exclusive_snatch_guard);
 
         let result = match inner {
             None => return Err(SurfaceError::TextureDestroyed),
             Some(resource::TextureInner::Surface { raw }) => {
-                let raw_surface = self.raw(device.backend()).unwrap();
-                let raw_queue = queue.raw();
-                let _fence_lock = device.fence.write();
-                unsafe { raw_queue.present(raw_surface, raw) }
+                let raw_surface = surface.raw(device.backend()).unwrap();
+                let raw_queue = self.raw();
+                // [`wgpu_hal::Queue::present`] requires the queue to be synchronized with submit calls and
+                // other present calls. Locking command indices prevents submits which must increment the
+                // submission index, and by `write`ing prevents other present calls.
+                let _command_indices = device.command_indices.write();
+                unsafe { raw_queue.present(raw_surface, raw, &damage_rects) }
             }
             _ => unreachable!(),
         };
@@ -324,8 +433,20 @@ impl Surface {
             },
         }
     }
+}
 
-    pub fn discard(&self) -> Result<(), SurfaceError> {
+impl Surface {
+    pub fn discard(self: &Arc<Self>) -> Result<(), SurfaceError> {
+        #[cfg(feature = "trace")]
+        if let Some(present) = self.presentation.lock().as_ref() {
+            if let Some(ref mut trace) = *present.device.trace.lock() {
+                trace.add(Action::DiscardSurfaceTexture(self.to_trace()));
+            }
+        }
+        self.discard_inner()
+    }
+
+    pub(crate) fn discard_inner(&self) -> Result<(), SurfaceError> {
         profiling::scope!("Surface::discard");
 
         let mut presentation = self.presentation.lock();
@@ -341,10 +462,13 @@ impl Surface {
         let texture = present
             .acquired_texture
             .take()
-            .ok_or(SurfaceError::AlreadyAcquired)?;
+            .ok_or(SurfaceError::NothingToPresent)?;
 
         let mut exclusive_snatch_guard = device.snatchable_lock.write();
-        let inner = texture.inner.snatch(&mut exclusive_snatch_guard);
+        let inner = texture
+            .state()
+            .ok()
+            .and_then(|state| state.inner.snatch(&mut exclusive_snatch_guard));
         drop(exclusive_snatch_guard);
 
         match inner {
@@ -358,66 +482,36 @@ impl Surface {
 
         Ok(())
     }
-}
 
-impl Global {
-    pub fn surface_get_current_texture(
-        &self,
-        surface_id: id::SurfaceId,
-        texture_id_in: Option<id::TextureId>,
-    ) -> Result<SurfaceOutput, SurfaceError> {
-        let surface = self.surfaces.get(surface_id);
-
-        let fid = self.hub.textures.prepare(texture_id_in);
-
-        let output = surface.get_current_texture()?;
-
+    pub fn release(self: &Arc<Self>) -> Result<(), SurfaceError> {
         #[cfg(feature = "trace")]
-        if let Some(present) = surface.presentation.lock().as_ref() {
+        if let Some(present) = self.presentation.lock().as_ref() {
             if let Some(ref mut trace) = *present.device.trace.lock() {
-                if let Some(texture) = present.acquired_texture.as_ref() {
-                    trace.add(Action::GetSurfaceTexture {
-                        id: texture.to_trace(),
-                        parent: surface.to_trace(),
-                    });
-                }
+                trace.add(Action::ReleaseSurfaceTexture(self.to_trace()));
             }
         }
-
-        let status = output.status;
-        let texture_id = output
-            .texture
-            .map(|texture| fid.assign(resource::Fallible::Valid(texture)));
-
-        Ok(SurfaceOutput {
-            status,
-            texture: texture_id,
-        })
+        self.release_inner()
     }
 
-    pub fn surface_present(&self, surface_id: id::SurfaceId) -> Result<Status, SurfaceError> {
-        let surface = self.surfaces.get(surface_id);
+    /// Like `discard`, drops the inner texture reference, but skips the
+    /// HAL `discard_texture` call. Safe to call during unwinding
+    pub(crate) fn release_inner(&self) -> Result<(), SurfaceError> {
+        profiling::scope!("Surface::release");
 
-        #[cfg(feature = "trace")]
-        if let Some(present) = surface.presentation.lock().as_ref() {
-            if let Some(ref mut trace) = *present.device.trace.lock() {
-                trace.add(Action::Present(surface.to_trace()));
-            }
-        }
+        let mut presentation = self.presentation.lock();
+        let Some(present) = presentation.as_mut() else {
+            return Err(SurfaceError::NotConfigured);
+        };
 
-        surface.present()
-    }
+        // `texture` is dropped here, decrementing the refcount of
+        // Arc<SwapchainAcquireSemaphore>. If this was the last Arc, the Texture
+        // is freed, which drops NativeSurfaceTextureMetadata and
+        // its Arc<SwapchainAcquireSemaphore>.
+        _ = present
+            .acquired_texture
+            .take()
+            .ok_or(SurfaceError::NothingToPresent)?;
 
-    pub fn surface_texture_discard(&self, surface_id: id::SurfaceId) -> Result<(), SurfaceError> {
-        let surface = self.surfaces.get(surface_id);
-
-        #[cfg(feature = "trace")]
-        if let Some(present) = surface.presentation.lock().as_ref() {
-            if let Some(ref mut trace) = *present.device.trace.lock() {
-                trace.add(Action::DiscardSurfaceTexture(surface.to_trace()));
-            }
-        }
-
-        surface.discard()
+        Ok(())
     }
 }

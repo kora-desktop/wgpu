@@ -1,10 +1,9 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{ffi, mem::ManuallyDrop, ptr, time::Duration};
-use std::sync::LazyLock;
 
 use glow::HasContext;
 use hashbrown::HashMap;
-use parking_lot::{MappedMutexGuard, Mutex, MutexGuard, RwLock};
+use wgpu_sync::{Lazy, MappedMutexGuard, Mutex, MutexGuard, RwLock};
 
 /// The amount of time to wait while trying to obtain a lock to the adapter context
 const CONTEXT_LOCK_TIMEOUT_SECS: u64 = 6;
@@ -14,6 +13,8 @@ const EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR: i32 = 0x0001;
 const EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT: i32 = 0x30BF;
 const EGL_PLATFORM_WAYLAND_KHR: u32 = 0x31D8;
 const EGL_PLATFORM_X11_KHR: u32 = 0x31D5;
+const EGL_PLATFORM_XCB_EXT: u32 = 0x31DC;
+const EGL_PLATFORM_XCB_SCREEN_EXT: u32 = 0x31DE;
 const EGL_PLATFORM_ANGLE_ANGLE: u32 = 0x3202;
 const EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE: u32 = 0x348F;
 const EGL_PLATFORM_ANGLE_DEBUG_LAYERS_ENABLED: u32 = 0x3451;
@@ -50,6 +51,13 @@ type EglDebugMessageControlFun = unsafe extern "system" fn(
     proc: EGLDEBUGPROCKHR,
     attrib_list: *const khronos_egl::Attrib,
 ) -> ffi::c_int;
+
+type EglSwapBuffersWithDamageFun = unsafe extern "system" fn(
+    display: *const ffi::c_void,
+    surface: *const ffi::c_void,
+    rects: *const ffi::c_int,
+    n_rects: ffi::c_int,
+) -> ffi::c_uint;
 
 unsafe extern "system" fn egl_debug_proc(
     error: khronos_egl::Enum,
@@ -122,9 +130,18 @@ fn choose_config(
         log::debug!("\tTrying {name}");
 
         attributes.clear();
+        let mut surface_type = 0;
         for &(_, tier_attr) in tiers[..=tier_max].iter() {
-            attributes.extend_from_slice(tier_attr);
+            for attribute in tier_attr.chunks_exact(2) {
+                if attribute[0] == khronos_egl::SURFACE_TYPE {
+                    surface_type |= attribute[1];
+                } else {
+                    attributes.extend_from_slice(attribute);
+                }
+            }
         }
+        // Duplicate EGL attribute keys are undefined and make Mesa return no configs.
+        attributes.extend_from_slice(&[khronos_egl::SURFACE_TYPE, surface_type]);
         // make sure the Alpha is enough to support sRGB
         match srgb_kind {
             SrgbFrameBufferKind::None => {}
@@ -191,9 +208,11 @@ impl EglContext {
 
 /// A wrapper around a [`glow::Context`] and the required EGL context that uses locking to guarantee
 /// exclusive access when shared with multiple threads.
+#[derive(Debug)]
 pub struct AdapterContext {
     glow: Mutex<ManuallyDrop<glow::Context>>,
     egl: Option<EglContext>,
+    compile: Option<CompileContexts>,
 }
 
 unsafe impl Sync for AdapterContext {}
@@ -264,6 +283,7 @@ struct EglContextLock<'a> {
 }
 
 /// A guard containing a lock to an [`AdapterContext`], while the GL context is kept current.
+#[expect(missing_debug_implementations)]
 pub struct AdapterContextLock<'a> {
     glow: MutexGuard<'a, ManuallyDrop<glow::Context>>,
     egl: Option<EglContextLock<'a>>,
@@ -328,6 +348,240 @@ impl AdapterContext {
 
         AdapterContextLock { glow, egl }
     }
+
+    /// Makes current on this thread a context that shares objects with this one, for compiling
+    /// pipelines without holding [`lock`](Self::lock), so a compile never stalls a frame.
+    ///
+    /// Returns [`None`] where no such context can be made; use [`lock`](Self::lock) then.
+    /// Dropping the guard waits for the context's work, so what it linked is complete before
+    /// another context uses it.
+    pub(super) fn lock_compile(&self) -> Option<CompileContextLock<'_>> {
+        let contexts = self.compile.as_ref()?;
+        let context = contexts.acquire()?;
+        Some(CompileContextLock {
+            contexts,
+            context: Some(context),
+        })
+    }
+}
+
+/// The most contexts compiling at once; each thread building a pipeline holds one.
+const MAX_COMPILE_CONTEXTS: usize = 4;
+
+/// Contexts sharing objects with an [`AdapterContext`], made when a pipeline build needs one.
+struct CompileContexts {
+    instance: Arc<EglInstance>,
+    display: khronos_egl::Display,
+    share: khronos_egl::Context,
+    config: khronos_egl::Config,
+    api: khronos_egl::Enum,
+    attributes: Vec<khronos_egl::Int>,
+    surfaceless: bool,
+    /// GL functions by name, as the adapter's context loaded them: EGL gives every context of a
+    /// display the same pointers, and looking each up again costs milliseconds on Android.
+    functions: HashMap<String, usize>,
+    pool: std::sync::Mutex<CompilePool>,
+    freed: std::sync::Condvar,
+}
+
+impl core::fmt::Debug for CompileContexts {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CompileContexts").finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct CompilePool {
+    idle: Vec<CompileContext>,
+    count: usize,
+    /// Set when the driver refused a context, so later builds use the adapter's at once.
+    failed: bool,
+}
+
+struct CompileContext {
+    raw: khronos_egl::Context,
+    pbuffer: Option<khronos_egl::Surface>,
+    glow: ManuallyDrop<glow::Context>,
+}
+
+impl CompileContexts {
+    fn lock_pool(&self) -> std::sync::MutexGuard<'_, CompilePool> {
+        self.pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Takes an idle context, or makes one, current on this thread.
+    fn acquire(&self) -> Option<CompileContext> {
+        let mut pool = self.lock_pool();
+        loop {
+            if pool.failed {
+                return None;
+            }
+            if let Some(context) = pool.idle.pop() {
+                drop(pool);
+                if let Err(error) = self.make_current(Some(&context)) {
+                    log::warn!("Making a GL compile context current failed: {error:?}");
+                    let mut pool = self.lock_pool();
+                    pool.failed = true;
+                    pool.idle.push(context);
+                    self.freed.notify_all();
+                    return None;
+                }
+                return Some(context);
+            }
+            if pool.count < MAX_COMPILE_CONTEXTS {
+                pool.count += 1;
+                break;
+            }
+            pool = self
+                .freed
+                .wait(pool)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        drop(pool);
+
+        match self.create() {
+            Ok(context) => Some(context),
+            Err(error) => {
+                log::warn!("No shared GL context for compiling pipelines: {error:?}");
+                let mut pool = self.lock_pool();
+                pool.count -= 1;
+                pool.failed = true;
+                self.freed.notify_all();
+                None
+            }
+        }
+    }
+
+    fn create(&self) -> Result<CompileContext, khronos_egl::Error> {
+        profiling::scope!("create GL compile context");
+        self.instance.bind_api(self.api)?;
+        let raw = self.instance.create_context(
+            self.display,
+            self.config,
+            Some(self.share),
+            &self.attributes,
+        )?;
+        let pbuffer = if self.surfaceless {
+            None
+        } else {
+            let attributes = [
+                khronos_egl::WIDTH,
+                1,
+                khronos_egl::HEIGHT,
+                1,
+                khronos_egl::NONE,
+            ];
+            match self
+                .instance
+                .create_pbuffer_surface(self.display, self.config, &attributes)
+            {
+                Ok(surface) => Some(surface),
+                Err(error) => {
+                    let _ = self.instance.destroy_context(self.display, raw);
+                    return Err(error);
+                }
+            }
+        };
+        if let Err(error) = self
+            .instance
+            .make_current(self.display, pbuffer, pbuffer, Some(raw))
+        {
+            if let Some(surface) = pbuffer {
+                let _ = self.instance.destroy_surface(self.display, surface);
+            }
+            let _ = self.instance.destroy_context(self.display, raw);
+            return Err(error);
+        }
+        let glow = unsafe {
+            glow::Context::from_loader_function(|name| {
+                self.functions
+                    .get(name)
+                    .map_or(ptr::null(), |&function| function as *const _)
+            })
+        };
+        Ok(CompileContext {
+            raw,
+            pbuffer,
+            glow: ManuallyDrop::new(glow),
+        })
+    }
+
+    fn make_current(&self, context: Option<&CompileContext>) -> Result<(), khronos_egl::Error> {
+        // The thread's bound API picks the context that a release lets go of.
+        self.instance.bind_api(self.api)?;
+        match context {
+            Some(context) => self.instance.make_current(
+                self.display,
+                context.pbuffer,
+                context.pbuffer,
+                Some(context.raw),
+            ),
+            None => self.instance.make_current(self.display, None, None, None),
+        }
+    }
+
+    fn release(&self, context: CompileContext) {
+        if let Err(error) = self.make_current(None) {
+            log::error!("Failed to release a GL compile context: {error:?}");
+        }
+        self.lock_pool().idle.push(context);
+        self.freed.notify_one();
+    }
+}
+
+impl Drop for CompileContexts {
+    fn drop(&mut self) {
+        let idle = core::mem::take(
+            &mut self
+                .pool
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .idle,
+        );
+        for mut context in idle {
+            // glow must drop with its context current.
+            if self.make_current(Some(&context)).is_ok() {
+                unsafe { ManuallyDrop::drop(&mut context.glow) };
+                let _ = self.make_current(None);
+            }
+            if let Some(surface) = context.pbuffer {
+                let _ = self.instance.destroy_surface(self.display, surface);
+            }
+            if let Err(error) = self.instance.destroy_context(self.display, context.raw) {
+                log::warn!("Error in destroy_context: {error:?}");
+            }
+        }
+    }
+}
+
+/// A guard holding a [`CompileContexts`] context current on this thread.
+pub(super) struct CompileContextLock<'a> {
+    contexts: &'a CompileContexts,
+    context: Option<CompileContext>,
+}
+
+impl core::ops::Deref for CompileContextLock<'_> {
+    type Target = glow::Context;
+
+    fn deref(&self) -> &Self::Target {
+        &self.context.as_ref().unwrap().glow
+    }
+}
+
+impl Drop for CompileContextLock<'_> {
+    fn drop(&mut self) {
+        if let Some(context) = self.context.take() {
+            // Another context may use a program only once its link completed here, and one still
+            // bound here would outlive its deletion.
+            unsafe {
+                context.glow.use_program(None);
+                context.glow.finish();
+            }
+            self.contexts.release(context);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -338,15 +592,24 @@ struct Inner {
     version: (i32, i32),
     supports_native_window: bool,
     config: khronos_egl::Config,
+    /// The client API and attributes `egl` was created with, which a context sharing its
+    /// objects must repeat.
+    api: khronos_egl::Enum,
+    context_attributes: Vec<khronos_egl::Int>,
     /// Method by which the framebuffer should support srgb
     srgb_kind: SrgbFrameBufferKind,
+    swap_buffers_with_damage: Option<EglSwapBuffersWithDamageFun>,
 }
+
+#[cfg(send_sync)]
+unsafe impl Send for Inner {}
+#[cfg(send_sync)]
+unsafe impl Sync for Inner {}
 
 // Different calls to `eglGetPlatformDisplay` may return the same `Display`, making it a global
 // state of all our `EglContext`s. This forces us to track the number of such context to prevent
 // terminating the display if it's currently used by another `EglContext`.
-static DISPLAYS_REFERENCE_COUNT: LazyLock<Mutex<HashMap<usize, usize>>> =
-    LazyLock::new(Default::default);
+static DISPLAYS_REFERENCE_COUNT: Lazy<Mutex<HashMap<usize, usize>>> = Lazy::new(Default::default);
 
 fn initialize_display(
     egl: &EglInstance,
@@ -395,8 +658,11 @@ impl Inner {
         display: khronos_egl::Display,
         force_gles_minor_version: wgt::Gles3MinorVersion,
     ) -> Result<Self, crate::InstanceError> {
-        let version = initialize_display(&egl, display)
-            .map_err(instance_err("failed to initialize EGL display connection"))?;
+        let version = {
+            profiling::scope!("eglInitialize");
+            initialize_display(&egl, display)
+                .map_err(instance_err("failed to initialize EGL display connection"))?
+        };
         let vendor = egl
             .query_string(Some(display), khronos_egl::VENDOR)
             .map_err(instance_err("failed to query EGL vendor"))?;
@@ -420,6 +686,23 @@ impl Inner {
             log::debug!("\tEGL surface: -srgb");
             SrgbFrameBufferKind::None
         };
+
+        let swap_buffers_with_damage =
+            if display_extensions.contains("EGL_KHR_swap_buffers_with_damage") {
+                egl.get_proc_address("eglSwapBuffersWithDamageKHR")
+            } else if display_extensions.contains("EGL_EXT_swap_buffers_with_damage") {
+                egl.get_proc_address("eglSwapBuffersWithDamageEXT")
+            } else {
+                None
+            }
+            .map(|address| unsafe {
+                core::mem::transmute::<extern "system" fn(), EglSwapBuffersWithDamageFun>(address)
+            });
+        if swap_buffers_with_damage.is_some() {
+            log::debug!("\tEGL surface: +swap_buffers_with_damage");
+        } else {
+            log::debug!("\tEGL surface: -swap_buffers_with_damage");
+        }
 
         if log::max_level() >= log::LevelFilter::Trace {
             log::trace!("Configurations:");
@@ -499,7 +782,7 @@ impl Inner {
         gl_context_attributes.extend(&context_attributes);
         gles_context_attributes.extend(&context_attributes);
 
-        let context = {
+        let (context, api, attributes) = {
             #[derive(Copy, Clone)]
             enum Robustness {
                 Core,
@@ -553,7 +836,7 @@ impl Inner {
                                     log::debug!("\tEGL context: -robust access");
                                 }
                             }
-                            return Ok(context);
+                            return Ok((context, api, context_attributes));
                         }
 
                         // Robust access context creation can fail with different error codes
@@ -636,7 +919,10 @@ impl Inner {
             version,
             supports_native_window,
             config,
+            api,
+            context_attributes: attributes,
             srgb_kind,
+            swap_buffers_with_damage,
         })
     }
 }
@@ -673,6 +959,7 @@ struct WindowSystemInterface {
     kind: WindowKind,
 }
 
+#[derive(Debug)]
 pub struct Instance {
     wsi: WindowSystemInterface,
     flags: wgt::InstanceFlags,
@@ -696,17 +983,10 @@ impl Instance {
             .expect("Could not lock instance. This is most-likely a deadlock.")
             .version
     }
-
-    pub fn egl_config(&self) -> khronos_egl::Config {
-        self.inner
-            .try_lock()
-            .expect("Could not lock instance. This is most-likely a deadlock.")
-            .config
-    }
 }
 
-unsafe impl Send for Instance {}
-unsafe impl Sync for Instance {}
+#[cfg(send_sync)]
+static_assertions::assert_impl_all!(Instance: Send, Sync);
 
 impl crate::Instance for Instance {
     type A = super::Api;
@@ -757,6 +1037,31 @@ impl crate::Instance for Instance {
         let egl1_5: Option<&Arc<EglInstance>> = Some(&egl);
 
         let (display, wsi_kind) = match (desc.display.map(|d| d.as_raw()), egl1_5) {
+            (Some(Rdh::Windows(_)) | None, Some(egl))
+                if cfg!(windows)
+                    && client_ext_str.contains("EGL_ANGLE_platform_angle")
+                    && client_ext_str.contains("EGL_ANGLE_platform_angle_d3d") =>
+            {
+                log::debug!("Using Angle platform with D3D11");
+                const EGL_PLATFORM_ANGLE_TYPE_ANGLE: u32 = 0x3203;
+                const EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE: u32 = 0x3208;
+                let display_attributes = [
+                    EGL_PLATFORM_ANGLE_TYPE_ANGLE as khronos_egl::Attrib,
+                    EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE as khronos_egl::Attrib,
+                    EGL_PLATFORM_ANGLE_DEBUG_LAYERS_ENABLED as khronos_egl::Attrib,
+                    usize::from(desc.flags.contains(wgt::InstanceFlags::VALIDATION)),
+                    khronos_egl::ATTRIB_NONE,
+                ];
+                let display = unsafe {
+                    egl.get_platform_display(
+                        EGL_PLATFORM_ANGLE_ANGLE,
+                        khronos_egl::DEFAULT_DISPLAY,
+                        &display_attributes,
+                    )
+                }
+                .map_err(instance_err("failed to get Angle D3D11 display"))?;
+                (display, WindowKind::Unknown)
+            }
             (Some(Rdh::Wayland(wayland_display_handle)), Some(egl))
                 if client_ext_str.contains("EGL_EXT_platform_wayland") =>
             {
@@ -812,7 +1117,27 @@ impl crate::Instance for Instance {
                 .map_err(instance_err("failed to get Angle display"))?;
                 (display, WindowKind::AngleX11)
             }
-            (Some(Rdh::Xcb(_xcb_display_handle)), Some(_egl)) => todo!("xcb"),
+            (Some(Rdh::Xcb(xcb_display_handle)), Some(egl))
+                if client_ext_str.contains("EGL_EXT_platform_xcb") =>
+            {
+                log::debug!("Using XCB platform");
+                let display_attributes = [
+                    EGL_PLATFORM_XCB_SCREEN_EXT as khronos_egl::Attrib,
+                    xcb_display_handle.screen as khronos_egl::Attrib,
+                    khronos_egl::ATTRIB_NONE,
+                ];
+                let display = unsafe {
+                    egl.get_platform_display(
+                        EGL_PLATFORM_XCB_EXT,
+                        xcb_display_handle
+                            .connection
+                            .map_or(khronos_egl::DEFAULT_DISPLAY, ptr::NonNull::as_ptr),
+                        &display_attributes,
+                    )
+                }
+                .map_err(instance_err("failed to get XCB display"))?;
+                (display, WindowKind::X11)
+            }
             x if client_ext_str.contains("EGL_MESA_platform_surfaceless") => {
                 log::debug!(
                     "No (or unknown) windowing system ({x:?}) present. Using surfaceless platform"
@@ -953,6 +1278,7 @@ impl crate::Instance for Instance {
             raw_window_handle: window_handle,
             swapchain: RwLock::new(None),
             srgb_kind: inner.srgb_kind,
+            swap_buffers_with_damage: inner.swap_buffers_with_damage,
         })
     }
 
@@ -963,13 +1289,34 @@ impl crate::Instance for Instance {
         let inner = self.inner.lock();
         inner.egl.make_current();
 
+        // glow asks for every function of desktop OpenGL 4.6. On Android each name the driver lacks
+        // costs a search of every loaded library, so skip the ones an ES context can't have.
+        let is_gles = inner
+            .egl
+            .instance
+            .query_context(
+                inner.egl.display,
+                inner.egl.raw,
+                khronos_egl::CONTEXT_CLIENT_TYPE,
+            )
+            .is_ok_and(|api| api == khronos_egl::OPENGL_ES_API as khronos_egl::Int);
+
+        profiling::scope!("load GL functions");
+        let mut functions = HashMap::new();
         let mut gl = unsafe {
             glow::Context::from_loader_function(|name| {
-                inner
+                if is_gles && !super::es_functions::contains(name) {
+                    return ptr::null();
+                }
+                let function = inner
                     .egl
                     .instance
                     .get_proc_address(name)
-                    .map_or(ptr::null(), |p| p as *const _)
+                    .map_or(ptr::null(), |p| p as *const ffi::c_void);
+                if !function.is_null() {
+                    functions.insert(String::from(name), function as usize);
+                }
+                function
             })
         };
 
@@ -997,12 +1344,27 @@ impl crate::Instance for Instance {
         let gl = ManuallyDrop::new(gl);
         inner.egl.unmake_current();
 
+        // Emscripten's EGL shares no objects between contexts.
+        let compile = (!cfg!(Emscripten)).then(|| CompileContexts {
+            instance: Arc::clone(&inner.egl.instance),
+            display: inner.egl.display,
+            share: inner.egl.raw,
+            config: inner.config,
+            api: inner.api,
+            attributes: inner.context_attributes.clone(),
+            surfaceless: inner.egl.pbuffer.is_none(),
+            functions,
+            pool: std::sync::Mutex::default(),
+            freed: std::sync::Condvar::new(),
+        });
+
         unsafe {
             super::Adapter::expose(
                 AdapterContext {
                     glow: Mutex::new(gl),
                     // ERROR: Copying owned reference handles here, be careful to not drop them!
                     egl: Some(inner.egl.clone()),
+                    compile,
                 },
                 self.options.clone(),
             )
@@ -1032,6 +1394,7 @@ impl super::Adapter {
                 AdapterContext {
                     glow: Mutex::new(ManuallyDrop::new(context)),
                     egl: None,
+                    compile: None,
                 },
                 options,
             )
@@ -1053,7 +1416,7 @@ impl super::Device {
 #[derive(Debug)]
 pub struct Swapchain {
     surface: khronos_egl::Surface,
-    wl_window: Option<*mut wayland_sys::egl::wl_egl_window>,
+    wl_window: Option<*mut ffi::c_void>,
     framebuffer: glow::Framebuffer,
     renderbuffer: glow::Renderbuffer,
     /// Extent because the window lies
@@ -1073,6 +1436,7 @@ pub struct Surface {
     raw_window_handle: raw_window_handle::RawWindowHandle,
     swapchain: RwLock<Option<Swapchain>>,
     srgb_kind: SrgbFrameBufferKind,
+    swap_buffers_with_damage: Option<EglSwapBuffersWithDamageFun>,
 }
 
 unsafe impl Send for Surface {}
@@ -1083,6 +1447,7 @@ impl Surface {
         &self,
         _suf_texture: super::Texture,
         context: &AdapterContext,
+        damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), crate::SurfaceError> {
         let gl = unsafe { context.get_without_egl_lock() };
         let swapchain = self.swapchain.read();
@@ -1107,6 +1472,7 @@ impl Surface {
         unsafe { gl.color_mask(true, true, true, true) };
 
         unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
+        unsafe { gl.draw_buffers(&[glow::BACK]) };
         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(sc.framebuffer)) };
 
         if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
@@ -1139,14 +1505,44 @@ impl Surface {
 
         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
 
-        self.egl
-            .instance
-            .swap_buffers(self.egl.display, sc.surface)
-            .map_err(|e| {
-                log::error!("swap_buffers failed: {e}");
-                crate::SurfaceError::Lost
-                // TODO: should we unset the current context here?
-            })?;
+        match self.swap_buffers_with_damage {
+            Some(swap_with_damage) if !damage_rects.is_empty() => {
+                // EGL uses a bottom-left origin.
+                let rects = damage_rects
+                    .iter()
+                    .flat_map(|rect| {
+                        [
+                            rect.x as ffi::c_int,
+                            (sc.extent.height - rect.y - rect.h) as ffi::c_int,
+                            rect.w as ffi::c_int,
+                            rect.h as ffi::c_int,
+                        ]
+                    })
+                    .collect::<Vec<ffi::c_int>>();
+                let ok = unsafe {
+                    swap_with_damage(
+                        self.egl.display.as_ptr(),
+                        sc.surface.as_ptr(),
+                        rects.as_ptr(),
+                        damage_rects.len() as ffi::c_int,
+                    )
+                };
+                if ok == khronos_egl::FALSE {
+                    log::error!("swap_buffers_with_damage failed");
+                    return Err(crate::SurfaceError::Lost);
+                }
+            }
+            _ => {
+                self.egl
+                    .instance
+                    .swap_buffers(self.egl.display, sc.surface)
+                    .map_err(|e| {
+                        log::error!("swap_buffers failed: {e}");
+                        crate::SurfaceError::Lost
+                        // TODO: should we unset the current context here?
+                    })?;
+            }
+        }
         self.egl
             .instance
             .make_current(self.egl.display, None, None, None)
@@ -1161,10 +1557,7 @@ impl Surface {
     unsafe fn unconfigure_impl(
         &self,
         device: &super::Device,
-    ) -> Option<(
-        khronos_egl::Surface,
-        Option<*mut wayland_sys::egl::wl_egl_window>,
-    )> {
+    ) -> Option<(khronos_egl::Surface, Option<*mut ffi::c_void>)> {
         let gl = &device.shared.context.lock();
         match self.swapchain.write().take() {
             Some(sc) => {
@@ -1196,11 +1589,12 @@ impl crate::Surface for Surface {
 
         let (surface, wl_window) = match unsafe { self.unconfigure_impl(device) } {
             Some((sc, wl_window)) => {
+                #[cfg(unix)]
                 if let Some(window) = wl_window {
                     wayland_sys::ffi_dispatch!(
                         wayland_sys::egl::wayland_egl_handle(),
                         wl_egl_window_resize,
-                        window,
+                        window.cast(),
                         config.extent.width as i32,
                         config.extent.height as i32,
                         0,
@@ -1211,6 +1605,7 @@ impl crate::Surface for Surface {
                 (sc, wl_window)
             }
             None => {
+                #[cfg_attr(not(unix), expect(unused_mut))]
                 let mut wl_window = None;
                 let (mut temp_xlib_handle, mut temp_xcb_handle);
                 let native_window_ptr = match (self.wsi.kind, self.raw_window_handle) {
@@ -1239,7 +1634,7 @@ impl crate::Surface for Surface {
                             config.extent.width as i32,
                             config.extent.height as i32,
                         );
-                        wl_window = Some(window);
+                        wl_window = Some(window.cast());
                         window.cast()
                     }
                     #[cfg(Emscripten)]
@@ -1288,7 +1683,7 @@ impl crate::Surface for Surface {
                         khronos_egl::SINGLE_BUFFER
                     },
                 ];
-                if config.format.is_srgb() {
+                if config.format.has_srgb_suffix() {
                     match self.srgb_kind {
                         SrgbFrameBufferKind::None => {}
                         SrgbFrameBufferKind::Core => {
@@ -1397,11 +1792,12 @@ impl crate::Surface for Surface {
                 .instance
                 .destroy_surface(self.egl.display, surface)
                 .unwrap();
-            if let Some(window) = wl_window {
+            if let Some(_window) = wl_window {
+                #[cfg(unix)]
                 wayland_sys::ffi_dispatch!(
                     wayland_sys::egl::wayland_egl_handle(),
                     wl_egl_window_destroy,
-                    window,
+                    _window.cast(),
                 );
             }
         }

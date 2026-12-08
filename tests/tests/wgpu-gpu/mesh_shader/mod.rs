@@ -1,6 +1,7 @@
 use wgpu::util::DeviceExt;
 use wgpu_test::{
-    gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters, TestingContext,
+    apply, gpu_test, image::ReadbackBuffers, GpuTestConfiguration, GpuTestInitializer,
+    TestParameters, TestingContext,
 };
 
 pub fn all_tests(tests: &mut Vec<GpuTestInitializer>) {
@@ -14,83 +15,11 @@ pub fn all_tests(tests: &mut Vec<GpuTestInitializer>) {
         MESH_DRAW_DIVERGENT,
         MESH_DRAW_INDIRECT,
         MESH_MULTI_DRAW_INDIRECT,
+        MESH_MULTI_DRAW_INDIRECT_COLOR_READBACK,
         MESH_MULTI_DRAW_INDIRECT_COUNT,
         MESH_PIPELINE_BASIC_MESH_NO_DRAW,
         MESH_PIPELINE_BASIC_TASK_MESH_FRAG_NO_DRAW,
     ]);
-}
-
-// Same as in mesh shader example
-fn compile_wgsl(device: &wgpu::Device) -> wgpu::ShaderModule {
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: None,
-        source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
-    })
-}
-
-fn compile_msl(device: &wgpu::Device) -> wgpu::ShaderModule {
-    unsafe {
-        device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
-            label: None,
-            msl: Some(std::borrow::Cow::Borrowed(include_str!("shader.metal"))),
-            num_workgroups: (1, 1, 1),
-            ..Default::default()
-        })
-    }
-}
-struct Shaders {
-    ts: Option<wgpu::ShaderModule>,
-    ms: wgpu::ShaderModule,
-    fs: Option<wgpu::ShaderModule>,
-    ts_name: &'static str,
-    ms_name: &'static str,
-    fs_name: &'static str,
-}
-fn get_shaders(
-    device: &wgpu::Device,
-    backend: wgpu::Backend,
-    info: &MeshPipelineTestInfo,
-) -> Shaders {
-    if info.divergent && info.use_task {
-        unreachable!();
-    }
-    // In the case that the platform does support mesh shaders, the dummy
-    // shader is used to avoid requiring PASSTHROUGH_SHADERS.
-    match backend {
-        wgpu::Backend::Vulkan | wgpu::Backend::Dx12 => {
-            let compiled = compile_wgsl(device);
-            Shaders {
-                ts: info.use_task.then_some(compiled.clone()),
-                ms: compiled.clone(),
-                fs: info.use_frag.then_some(compiled),
-                ts_name: "ts_main",
-                ms_name: if info.divergent {
-                    "ms_divergent"
-                } else if info.use_task {
-                    "ms_main"
-                } else {
-                    "ms_no_ts"
-                },
-                fs_name: "fs_main",
-            }
-        }
-        wgpu::Backend::Metal => {
-            let compiled = compile_msl(device);
-            Shaders {
-                ts: info.use_task.then_some(compiled.clone()),
-                ms: compiled.clone(),
-                fs: info.use_frag.then_some(compiled),
-                ts_name: "taskShader",
-                ms_name: if info.use_task {
-                    "meshShader"
-                } else {
-                    "meshNoTaskShader"
-                },
-                fs_name: "fragShader",
-            }
-        }
-        _ => unreachable!(),
-    }
 }
 
 fn create_depth(
@@ -110,6 +39,7 @@ fn create_depth(
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let depth_view = depth_texture.create_view(&Default::default());
     let state = wgpu::DepthStencilState {
@@ -130,18 +60,10 @@ struct MeshPipelineTestInfo {
 }
 
 fn mesh_pipeline_build(ctx: &TestingContext, info: MeshPipelineTestInfo) {
-    let backend = ctx.adapter.get_info().backend;
     let device = &ctx.device;
     let (_depth_image, depth_view, depth_state) = create_depth(device);
 
-    let Shaders {
-        ts,
-        ms,
-        fs,
-        ts_name,
-        ms_name,
-        fs_name,
-    } = get_shaders(device, backend, &info);
+    let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
         bind_group_layouts: &[],
@@ -150,19 +72,25 @@ fn mesh_pipeline_build(ctx: &TestingContext, info: MeshPipelineTestInfo) {
     let pipeline = device.create_mesh_pipeline(&wgpu::MeshPipelineDescriptor {
         label: None,
         layout: Some(&layout),
-        task: ts.as_ref().map(|task| wgpu::TaskState {
-            module: task,
-            entry_point: Some(ts_name),
-            compilation_options: Default::default(),
+        task: info.use_task.then_some(wgpu::TaskState {
+            module: &shader,
+            entry_point: Some("ts_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
         }),
         mesh: wgpu::MeshState {
-            module: &ms,
-            entry_point: Some(ms_name),
+            module: &shader,
+            entry_point: Some(if info.divergent && info.use_task {
+                "ms_divergent"
+            } else if info.use_task {
+                "ms_main"
+            } else {
+                "ms_no_ts"
+            }),
             compilation_options: Default::default(),
         },
-        fragment: fs.as_ref().map(|frag| wgpu::FragmentState {
-            module: frag,
-            entry_point: Some(fs_name),
+        fragment: info.use_frag.then_some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
             targets: &[],
             compilation_options: Default::default(),
         }),
@@ -214,19 +142,10 @@ pub enum DrawType {
 }
 
 fn mesh_draw(ctx: &TestingContext, draw_type: DrawType, info: MeshPipelineTestInfo) {
-    let backend = ctx.adapter.get_info().backend;
     let device = &ctx.device;
     let (_depth_image, depth_view, depth_state) = create_depth(device);
 
-    let Shaders {
-        ts,
-        ms,
-        fs,
-        ts_name,
-        ms_name,
-        fs_name,
-    } = get_shaders(device, backend, &info);
-    let frag = fs.unwrap();
+    let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
         bind_group_layouts: &[],
@@ -235,19 +154,25 @@ fn mesh_draw(ctx: &TestingContext, draw_type: DrawType, info: MeshPipelineTestIn
     let pipeline = device.create_mesh_pipeline(&wgpu::MeshPipelineDescriptor {
         label: None,
         layout: Some(&layout),
-        task: ts.as_ref().map(|task| wgpu::TaskState {
-            module: task,
-            entry_point: Some(ts_name),
-            compilation_options: Default::default(),
+        task: info.use_task.then_some(wgpu::TaskState {
+            module: &shader,
+            entry_point: Some("ts_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
         }),
         mesh: wgpu::MeshState {
-            module: &ms,
-            entry_point: Some(ms_name),
+            module: &shader,
+            entry_point: Some(if info.divergent && info.use_task {
+                "ms_divergent"
+            } else if info.use_task {
+                "ms_main"
+            } else {
+                "ms_no_ts"
+            }),
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
-            module: &frag,
-            entry_point: Some(fs_name),
+            module: &shader,
+            entry_point: Some("fs_main"),
             targets: &[],
             compilation_options: Default::default(),
         }),
@@ -320,9 +245,123 @@ fn mesh_draw(ctx: &TestingContext, draw_type: DrawType, info: MeshPipelineTestIn
         .unwrap();
 }
 
+async fn mesh_multi_draw_indirect_color_readback(ctx: TestingContext) {
+    let device = &ctx.device;
+    let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_mesh_pipeline(&wgpu::MeshPipelineDescriptor {
+        label: None,
+        layout: Some(&layout),
+        task: Some(wgpu::TaskState {
+            module: &shader,
+            entry_point: Some("ts_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        mesh: wgpu::MeshState {
+            module: &shader,
+            entry_point: Some("ms_main"),
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview: None,
+        cache: None,
+    });
+
+    // Enough draws to take Metal's ICB path (`ICB_MIN_DRAW_COUNT`).
+    let indirect_args = [wgpu::util::DispatchIndirectArgs { x: 1, y: 1, z: 1 }; 512];
+    let indirect_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        usage: wgpu::BufferUsages::INDIRECT,
+        contents: bytemuck::cast_slice(&indirect_args),
+    });
+
+    let texture_size = wgpu::Extent3d {
+        width: 64,
+        height: 64,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: texture_size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let readback = ReadbackBuffers::new(device, &texture);
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &texture_view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    // Transparent black, so an untouched target reads back as
+                    // all zeros and the assertion below cannot pass vacuously.
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.multi_draw_mesh_tasks_indirect(&indirect_buffer, 0, indirect_args.len() as u32);
+    }
+
+    readback.copy_from(device, &mut encoder, &texture);
+    ctx.queue.submit([encoder.finish()]);
+
+    assert!(
+        !readback.are_zero(&ctx).await,
+        "multi_draw_mesh_tasks_indirect should render something over the transparent clear"
+    );
+}
+
 fn default_gpu_test_config(draw_type: DrawType) -> GpuTestConfiguration {
+    let params = TestParameters::default();
+    // Metal's shader validation layer (MTL_SHADER_VALIDATION=1, which the
+    // harness enables) makes GPU-generated mesh commands in indirect command
+    // buffers execute without drawing anything on macOS 26+ / Apple9, and
+    // reports nothing; the same commands draw correctly without it. That
+    // holds with every inherited bind count at 31 too, so it isn't a bind
+    // count the commands read past. Multi-draws can be lowered to ICBs on
+    // Metal, so they run without shader validation, as the ray-tracing tests
+    // already do.
+    let params = match draw_type {
+        DrawType::MultiIndirect => params.disable_mtl_shader_validation(),
+        DrawType::Standard | DrawType::Indirect | DrawType::MultiIndirectCount => params,
+    };
     GpuTestConfiguration::new().parameters(
-        TestParameters::default()
+        params
             .instance_flags(wgpu::InstanceFlags::GPU_BASED_VALIDATION)
             .features(
                 wgpu::Features::EXPERIMENTAL_MESH_SHADER
@@ -347,7 +386,7 @@ fn default_gpu_test_config(draw_type: DrawType) -> GpuTestConfiguration {
     )
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 pub static MESH_PIPELINE_BASIC_MESH: GpuTestConfiguration =
     default_gpu_test_config(DrawType::Standard).run_sync(|ctx| {
         mesh_pipeline_build(
@@ -360,7 +399,7 @@ pub static MESH_PIPELINE_BASIC_MESH: GpuTestConfiguration =
             },
         );
     });
-#[gpu_test]
+#[apply(gpu_test!)]
 pub static MESH_PIPELINE_BASIC_TASK_MESH: GpuTestConfiguration =
     default_gpu_test_config(DrawType::Standard).run_sync(|ctx| {
         mesh_pipeline_build(
@@ -373,7 +412,7 @@ pub static MESH_PIPELINE_BASIC_TASK_MESH: GpuTestConfiguration =
             },
         );
     });
-#[gpu_test]
+#[apply(gpu_test!)]
 pub static MESH_PIPELINE_BASIC_MESH_FRAG: GpuTestConfiguration =
     default_gpu_test_config(DrawType::Standard).run_sync(|ctx| {
         mesh_pipeline_build(
@@ -386,7 +425,7 @@ pub static MESH_PIPELINE_BASIC_MESH_FRAG: GpuTestConfiguration =
             },
         );
     });
-#[gpu_test]
+#[apply(gpu_test!)]
 pub static MESH_PIPELINE_BASIC_TASK_MESH_FRAG: GpuTestConfiguration =
     default_gpu_test_config(DrawType::Standard).run_sync(|ctx| {
         mesh_pipeline_build(
@@ -399,7 +438,7 @@ pub static MESH_PIPELINE_BASIC_TASK_MESH_FRAG: GpuTestConfiguration =
             },
         );
     });
-#[gpu_test]
+#[apply(gpu_test!)]
 pub static MESH_PIPELINE_BASIC_MESH_NO_DRAW: GpuTestConfiguration =
     default_gpu_test_config(DrawType::Standard).run_sync(|ctx| {
         mesh_pipeline_build(
@@ -412,7 +451,7 @@ pub static MESH_PIPELINE_BASIC_MESH_NO_DRAW: GpuTestConfiguration =
             },
         );
     });
-#[gpu_test]
+#[apply(gpu_test!)]
 pub static MESH_PIPELINE_BASIC_TASK_MESH_FRAG_NO_DRAW: GpuTestConfiguration =
     default_gpu_test_config(DrawType::Standard).run_sync(|ctx| {
         mesh_pipeline_build(
@@ -427,7 +466,7 @@ pub static MESH_PIPELINE_BASIC_TASK_MESH_FRAG_NO_DRAW: GpuTestConfiguration =
     });
 
 // Mesh draw
-#[gpu_test]
+#[apply(gpu_test!)]
 pub static MESH_DRAW: GpuTestConfiguration =
     default_gpu_test_config(DrawType::Standard).run_sync(|ctx| {
         mesh_draw(
@@ -441,7 +480,7 @@ pub static MESH_DRAW: GpuTestConfiguration =
             },
         );
     });
-#[gpu_test]
+#[apply(gpu_test!)]
 pub static MESH_DRAW_NO_TASK: GpuTestConfiguration = default_gpu_test_config(DrawType::Standard)
     .run_sync(|ctx| {
         mesh_draw(
@@ -455,7 +494,7 @@ pub static MESH_DRAW_NO_TASK: GpuTestConfiguration = default_gpu_test_config(Dra
             },
         );
     });
-#[gpu_test]
+#[apply(gpu_test!)]
 pub static MESH_DRAW_DIVERGENT: GpuTestConfiguration = default_gpu_test_config(DrawType::Standard)
     .run_sync(|ctx| {
         mesh_draw(
@@ -469,7 +508,7 @@ pub static MESH_DRAW_DIVERGENT: GpuTestConfiguration = default_gpu_test_config(D
             },
         );
     });
-#[gpu_test]
+#[apply(gpu_test!)]
 pub static MESH_DRAW_INDIRECT: GpuTestConfiguration = default_gpu_test_config(DrawType::Indirect)
     .run_sync(|ctx| {
         mesh_draw(
@@ -483,7 +522,7 @@ pub static MESH_DRAW_INDIRECT: GpuTestConfiguration = default_gpu_test_config(Dr
             },
         );
     });
-#[gpu_test]
+#[apply(gpu_test!)]
 pub static MESH_MULTI_DRAW_INDIRECT: GpuTestConfiguration =
     default_gpu_test_config(DrawType::MultiIndirect).run_sync(|ctx| {
         mesh_draw(
@@ -497,7 +536,11 @@ pub static MESH_MULTI_DRAW_INDIRECT: GpuTestConfiguration =
             },
         );
     });
-#[gpu_test]
+#[apply(gpu_test!)]
+pub static MESH_MULTI_DRAW_INDIRECT_COLOR_READBACK: GpuTestConfiguration =
+    default_gpu_test_config(DrawType::MultiIndirect)
+        .run_async(mesh_multi_draw_indirect_color_readback);
+#[apply(gpu_test!)]
 pub static MESH_MULTI_DRAW_INDIRECT_COUNT: GpuTestConfiguration =
     default_gpu_test_config(DrawType::MultiIndirectCount).run_sync(|ctx| {
         mesh_draw(

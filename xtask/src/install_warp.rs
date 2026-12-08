@@ -3,7 +3,7 @@ use pico_args::Arguments;
 use xshell::Shell;
 
 /// Keep this in sync with .github/actions/install-warp/action.yml
-const WARP_VERSION: &str = "1.0.16.1";
+const WARP_VERSION: &str = "1.0.20";
 
 /// Run the install-warp subcommand
 pub fn run_install_warp(shell: Shell, mut args: Arguments) -> anyhow::Result<()> {
@@ -65,7 +65,16 @@ pub fn install_warp(shell: &Shell, target_dir: &str) -> anyhow::Result<()> {
     log::info!("Downloading WARP from {warp_url}");
     shell
         .cmd("curl.exe")
-        .args(["-L", "--retry", "5", &warp_url, "-o", "warp.zip"])
+        .args([
+            "-L",
+            "--fail",
+            "--retry",
+            "5",
+            "--retry-all-errors",
+            &warp_url,
+            "-o",
+            "warp.zip",
+        ])
         .run()
         .context("Failed to download WARP package")?;
 

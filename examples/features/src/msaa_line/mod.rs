@@ -55,11 +55,11 @@ impl Example {
                 module: shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4],
-                }],
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
@@ -112,9 +112,11 @@ impl Example {
             sample_count,
             dimension: wgpu::TextureDimension::D2,
             format: config.view_formats[0],
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TRANSIENT_ATTACHMENT,
             label: None,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         };
 
         device
@@ -228,17 +230,13 @@ impl crate::framework::Example for Example {
             } => match logical_key {
                 // TODO: Switch back to full scans of possible options when we expose
                 //       supported sample counts to the user.
-                Key::Named(NamedKey::ArrowLeft) => {
-                    if self.sample_count == self.max_sample_count {
-                        self.sample_count = 1;
-                        self.rebuild_bundle = true;
-                    }
+                Key::Named(NamedKey::ArrowLeft) if self.sample_count == self.max_sample_count => {
+                    self.sample_count = 1;
+                    self.rebuild_bundle = true;
                 }
-                Key::Named(NamedKey::ArrowRight) => {
-                    if self.sample_count == 1 {
-                        self.sample_count = self.max_sample_count;
-                        self.rebuild_bundle = true;
-                    }
+                Key::Named(NamedKey::ArrowRight) if self.sample_count == 1 => {
+                    self.sample_count = self.max_sample_count;
+                    self.rebuild_bundle = true;
                 }
                 _ => {}
             },
@@ -321,7 +319,7 @@ pub fn main() {
 }
 
 #[cfg(test)]
-#[wgpu_test::gpu_test]
+#[wgpu_test::apply(wgpu_test::gpu_test!)]
 pub static TEST: crate::framework::ExampleTestParams = crate::framework::ExampleTestParams {
     name: "msaa-line",
     image_path: "/examples/features/src/msaa_line/screenshot.png",

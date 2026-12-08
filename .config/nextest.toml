@@ -1,14 +1,22 @@
 # None of our tests should take longer than 45s, and if they've gone 2x that,
 # terminate them to prevent infinite run-on.
+#
+# The period is 15s rather than 45s only so that the log gets a liveness
+# heartbeat every 15s; nextest prints a `SLOW` line once per period, and CI
+# hosts that stall are hard to distinguish from slow tests without one.
+# See <https://github.com/gfx-rs/wgpu/issues/9248>.
 [profile.default]
 default-filter = "!test(~oom_test)"
-slow-timeout = { period = "45s", terminate-after = 2 }
+slow-timeout = { period = "15s", terminate-after = 6 }
 fail-fast = false
 retries = 0
 
-[profile.default-miri]
-# Miri is very very slow, so give it a much longer timeout.
-slow-timeout = { period = "120s", terminate-after = 4 }
+# Per-test start times and durations, kept as a CI artifact so that
+# intermittent timeouts can be analyzed after the run logs expire (#9248).
+[profile.default.junit]
+path = "junit.xml"
+store-success-output = false
+store-failure-output = false
 
 # Use two threads for tests with "2 threads" in their name
 [[profile.default.overrides]]
@@ -35,6 +43,13 @@ filter = 'test(wgpu_gpu::image_atomics::image_32_atomics)'
 platform = 'cfg(target_vendor = "apple")'
 retries = 1
 
+# `wait_indefinitely_long_running` holds the GPU for seconds. On shared
+# virtual GPUs this stalls the GPU work of concurrent tests.
+[[profile.default.overrides]]
+filter = 'test(~poll::wait_indefinitely_long_running)'
+platform = 'cfg(target_vendor = "apple")'
+threads-required = "num-test-threads"
+
 [[profile.default.overrides]]
 filter = 'test(compile_fail)'
 slow-timeout = { period = "3m", terminate-after = 2 }
@@ -51,3 +66,13 @@ threads-required = "num-test-threads"
 [[profile.default.overrides]]
 priority = 1
 filter = 'test(clear_texture) | test(clear_buffer_range_respected) | test(compile_fail) | test(test_api)'
+
+[profile.wasm]
+default-filter = "test([wasm])"
+slow-timeout = { period = "15s", terminate-after = 6 }
+fail-fast = false
+retries = 0
+
+[profile.default-miri]
+# Miri is very very slow, so give it a much longer timeout.
+slow-timeout = { period = "120s", terminate-after = 4 }

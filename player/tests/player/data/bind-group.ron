@@ -14,9 +14,9 @@
                 (
                     binding: 0,
                     visibility: "VERTEX | FRAGMENT",
-                    ty: Buffer(
+                    buffer: Some(BufferBindingLayout(
                         ty: Uniform,
-                    ),
+                    )),
                 ),
             ],
         )),
@@ -50,7 +50,7 @@
             data: File("empty.wgsl"),
         ),
         CreateComputePipeline(
-            id: Some(PointerId(0x10)),
+            id: PointerId(0x10),
             desc: (
                 label: None,
                 layout: Some(PointerId(0x10)),

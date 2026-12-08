@@ -23,6 +23,14 @@ impl crate::ScalarKind {
 }
 
 impl crate::Scalar {
+    pub const I16: Self = Self {
+        kind: crate::ScalarKind::Sint,
+        width: 2,
+    };
+    pub const U16: Self = Self {
+        kind: crate::ScalarKind::Uint,
+        width: 2,
+    };
     pub const I32: Self = Self {
         kind: crate::ScalarKind::Sint,
         width: 4,
@@ -106,6 +114,8 @@ pub fn concrete_int_scalars() -> impl Iterator<Item = ir::Scalar> {
     [
         ir::Scalar::I32,
         ir::Scalar::U32,
+        ir::Scalar::I16,
+        ir::Scalar::U16,
         ir::Scalar::I64,
         ir::Scalar::U64,
     ]
@@ -264,6 +274,7 @@ impl crate::TypeInner {
             | Self::Sampler { .. }
             | Self::AccelerationStructure { .. }
             | Self::RayQuery { .. }
+            | Self::HitObject
             | Self::BindingArray { .. } => Some(0),
         }
     }
@@ -364,6 +375,36 @@ impl crate::TypeInner {
         }
     }
 
+    /// True when host code may need a storage buffer byte size for this type, for bounds checks
+    /// or WGSL `arrayLength`. Includes runtime-sized arrays and `binding_array` of element types
+    /// that qualify.
+    ///
+    /// The Metal backend treats this like “needs array length metadata”: it decides which globals
+    /// get entries in the synthesized `_mslBufferSizes` struct that those entry points take.
+    ///
+    /// A struct matches only if its last field is a runtime-sized array. This method does not open
+    /// a trailing struct to look at its members. [`Self::is_dynamically_sized`] does.
+    pub fn needs_host_buffer_byte_size(&self, types: &crate::UniqueArena<crate::Type>) -> bool {
+        use crate::TypeInner as Ti;
+        match *self {
+            Ti::Struct { ref members, .. } => members.last().is_some_and(|m| {
+                matches!(
+                    types[m.ty].inner,
+                    Ti::Array {
+                        size: crate::ArraySize::Dynamic,
+                        ..
+                    }
+                )
+            }),
+            Ti::Array {
+                size: crate::ArraySize::Dynamic,
+                ..
+            } => true,
+            Ti::BindingArray { base, .. } => types[base].inner.needs_host_buffer_byte_size(types),
+            _ => false,
+        }
+    }
+
     /// Returns true if `self` is a constructible type.
     pub fn is_constructible(&self, types: &crate::UniqueArena<crate::Type>) -> bool {
         use crate::TypeInner as Ti;
@@ -389,6 +430,7 @@ impl crate::TypeInner {
             | Ti::Vector { .. }
             | Ti::Matrix { .. }
             | Ti::RayQuery { .. }
+            | Ti::HitObject
             | Ti::CooperativeMatrix { .. } => true,
         }
     }
@@ -441,6 +483,7 @@ impl crate::TypeInner {
             | crate::TypeInner::Sampler { .. }
             | crate::TypeInner::AccelerationStructure { .. }
             | crate::TypeInner::RayQuery { .. }
+            | crate::TypeInner::HitObject
             | crate::TypeInner::BindingArray { .. } => None,
         }
     }
@@ -464,8 +507,20 @@ impl crate::TypeInner {
             | crate::TypeInner::Sampler { .. }
             | crate::TypeInner::AccelerationStructure { .. }
             | crate::TypeInner::RayQuery { .. }
+            | crate::TypeInner::HitObject
             | crate::TypeInner::BindingArray { .. } => false,
         }
+    }
+
+    /// Return true if `self` is an external texture.
+    pub const fn is_external_image(&self) -> bool {
+        matches!(
+            self,
+            crate::TypeInner::Image {
+                class: crate::ImageClass::External,
+                ..
+            }
+        )
     }
 
     /// Determine whether `self` automatically converts to `goal`.
@@ -601,6 +656,15 @@ macro_rules! define_int_float_limits {
     };
 }
 
+// i16 range [-32768, 32767] fits exactly in f16 (max 65504), f32, and f64.
+// u16 range [0, 65535] fits exactly in f32 and f64. For f16, max exactly
+// representable is 65504 (f16::MAX).
+define_int_float_limits!(i16, half::f16, half::f16::MIN, half::f16::MAX);
+define_int_float_limits!(u16, half::f16, half::f16::ZERO, half::f16::MAX);
+define_int_float_limits!(i16, f32, -32768.0f32, 32767.0f32);
+define_int_float_limits!(u16, f32, 0.0f32, 65535.0f32);
+define_int_float_limits!(i16, f64, -32768.0f64, 32767.0f64);
+define_int_float_limits!(u16, f64, 0.0f64, 65535.0f64);
 define_int_float_limits!(i32, half::f16, half::f16::MIN, half::f16::MAX);
 define_int_float_limits!(u32, half::f16, half::f16::ZERO, half::f16::MAX);
 define_int_float_limits!(i64, half::f16, half::f16::MIN, half::f16::MAX);
@@ -627,12 +691,20 @@ define_int_float_limits!(u64, f64, 0.0f64, 18446744073709549568.0f64);
 /// Returns a tuple of [`crate::Literal`]s representing the minimum and maximum
 /// float values exactly representable by the provided float and integer types.
 /// Panics if `float` is not one of `F16`, `F32`, or `F64`, or `int` is
-/// not one of `I32`, `U32`, `I64`, or `U64`.
+/// not one of `I16`, `U16`, `I32`, `U32`, `I64`, or `U64`.
 pub fn min_max_float_representable_by(
     float: crate::Scalar,
     int: crate::Scalar,
 ) -> (crate::Literal, crate::Literal) {
     match (float, int) {
+        (crate::Scalar::F16, crate::Scalar::I16) => (
+            crate::Literal::F16(i16::min_float()),
+            crate::Literal::F16(i16::max_float()),
+        ),
+        (crate::Scalar::F16, crate::Scalar::U16) => (
+            crate::Literal::F16(u16::min_float()),
+            crate::Literal::F16(u16::max_float()),
+        ),
         (crate::Scalar::F16, crate::Scalar::I32) => (
             crate::Literal::F16(i32::min_float()),
             crate::Literal::F16(i32::max_float()),
@@ -649,6 +721,14 @@ pub fn min_max_float_representable_by(
             crate::Literal::F16(u64::min_float()),
             crate::Literal::F16(u64::max_float()),
         ),
+        (crate::Scalar::F32, crate::Scalar::I16) => (
+            crate::Literal::F32(i16::min_float()),
+            crate::Literal::F32(i16::max_float()),
+        ),
+        (crate::Scalar::F32, crate::Scalar::U16) => (
+            crate::Literal::F32(u16::min_float()),
+            crate::Literal::F32(u16::max_float()),
+        ),
         (crate::Scalar::F32, crate::Scalar::I32) => (
             crate::Literal::F32(i32::min_float()),
             crate::Literal::F32(i32::max_float()),
@@ -664,6 +744,14 @@ pub fn min_max_float_representable_by(
         (crate::Scalar::F32, crate::Scalar::U64) => (
             crate::Literal::F32(u64::min_float()),
             crate::Literal::F32(u64::max_float()),
+        ),
+        (crate::Scalar::F64, crate::Scalar::I16) => (
+            crate::Literal::F64(i16::min_float()),
+            crate::Literal::F64(i16::max_float()),
+        ),
+        (crate::Scalar::F64, crate::Scalar::U16) => (
+            crate::Literal::F64(u16::min_float()),
+            crate::Literal::F64(u16::max_float()),
         ),
         (crate::Scalar::F64, crate::Scalar::I32) => (
             crate::Literal::F64(i32::min_float()),
