@@ -310,16 +310,7 @@ impl super::Device {
                         options.lang_version,
                         preserve_invariance,
                     );
-                    super::precompiled::find(key).and_then(|metallib| {
-                        super::library_from_metallib::new_library_from_metallib_bytes(
-                            &self.shared.device,
-                            metallib,
-                        )
-                        .inspect_err(|err| {
-                            log::warn!("Loading the precompiled library {key:016x}: {err}");
-                        })
-                        .ok()
-                    })
+                    super::precompiled::load(&self.shared.device, key, stage.entry_point)
                 };
 
                 let library = match precompiled {
