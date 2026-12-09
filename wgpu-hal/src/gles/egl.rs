@@ -1549,6 +1549,14 @@ impl Surface {
                     })?;
             }
         }
+        if sc.offscreen.is_none() {
+            // Until a pass draws into the window again: a driver may dequeue the next buffer when
+            // the window is made current, which would block uploads for the next frame on it.
+            let mut current = self.egl.draw_surface.lock();
+            if *current == Some(sc.surface) {
+                *current = None;
+            }
+        }
         self.egl
             .instance
             .make_current(self.egl.display, None, None, None)
