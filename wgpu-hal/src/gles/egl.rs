@@ -276,7 +276,9 @@ impl AdapterContext {
     }
 
     /// Makes `surface` the default framebuffer of the locked context, and of later locks.
-    pub(super) fn bind_window(&self, surface: khronos_egl::Surface) {
+    /// `flush` runs first when the surface changes, so the switch has nothing left to flush
+    /// while the take of the window's buffer is timed.
+    pub(super) fn bind_window(&self, surface: khronos_egl::Surface, flush: impl FnOnce()) {
         let Some(egl) = self.egl.as_ref() else {
             return;
         };
@@ -284,6 +286,7 @@ impl AdapterContext {
         if *current == Some(surface) {
             return;
         }
+        flush();
         // From here: some drivers take the buffer when the window is made current.
         let start = std::time::Instant::now();
         match egl
@@ -1564,6 +1567,11 @@ impl Surface {
     /// next frame is acquired after a new `configure`, so ask for one now.
     pub fn direct_present_lost(&self) -> bool {
         self.flip_lost.load(Ordering::Relaxed)
+            && self
+                .swapchain
+                .read()
+                .as_ref()
+                .is_some_and(|sc| sc.flipped_window.is_some())
     }
 
     pub(super) unsafe fn present(
@@ -1613,8 +1621,8 @@ impl Surface {
             if sc.window.is_some() {
                 wait = self.egl.take_window_buffer(sc.surface, start);
             }
-            // A direct window is flipped by the compositor, so its copy is not.
-            unsafe { self.blit_to_window(&gl, sc, framebuffer, sc.window.is_none()) };
+            let flip = super::direct_present::copy_flips(sc.window.is_some());
+            unsafe { self.blit_to_window(&gl, sc, framebuffer, flip) };
         }
 
         match self.swap_buffers_with_damage {
@@ -1788,7 +1796,8 @@ impl Surface {
                 if let Some((framebuffer, renderbuffer)) = sc.offscreen {
                     unsafe { gl.delete_renderbuffer(renderbuffer) };
                     unsafe { gl.delete_framebuffer(framebuffer) };
-                } else {
+                }
+                if sc.window.is_some() {
                     let mut current = self.egl.draw_surface.lock();
                     if *current == Some(sc.surface) {
                         *current = None;
@@ -1990,6 +1999,11 @@ impl crate::Surface for Surface {
 
         let format_desc = device.shared.describe_texture_format(config.format);
         if direct {
+            if !self.egl.buffer_age {
+                log::info!(
+                    "direct present: no EGL_EXT_buffer_age, so a full window queue is not seen"
+                );
+            }
             let window = super::direct_present::Window {
                 surface,
                 srgb_toggle: !device.shared.es
@@ -2061,15 +2075,17 @@ impl crate::Surface for Surface {
             // Its frames would show upside down; configuring again picks the blit.
             return Err(crate::SurfaceError::Outdated);
         }
-        let inner = match (sc.offscreen, sc.window) {
-            (Some((_, renderbuffer)), None) => {
-                super::TextureInner::Renderbuffer { raw: renderbuffer }
+        let target = super::direct_present::frame_target(
+            sc.window.is_some(),
+            sc.offscreen.is_some(),
+            &self.pacing.lock(),
+        );
+        let inner = match (target, sc.offscreen, sc.window) {
+            (super::direct_present::Target::Offscreen, Some((_, raw)), _) => {
+                super::TextureInner::Renderbuffer { raw }
             }
-            (Some((_, renderbuffer)), Some(_)) if self.pacing.lock().offscreen() => {
-                super::TextureInner::Renderbuffer { raw: renderbuffer }
-            }
-            (_, Some(window)) => super::TextureInner::DirectWindow(window),
-            (None, None) => unreachable!("a swapchain draws offscreen or into its window"),
+            (_, _, Some(window)) => super::TextureInner::DirectWindow(window),
+            _ => unreachable!("a swapchain draws offscreen or into its window"),
         };
         let texture = super::Texture {
             inner,

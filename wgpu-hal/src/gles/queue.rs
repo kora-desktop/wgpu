@@ -107,7 +107,9 @@ impl super::Queue {
     /// Makes `window` the draw framebuffer.
     #[cfg(gles_egl)]
     unsafe fn bind_window(&self, gl: &glow::Context, window: super::direct_present::Window) {
-        self.shared.context.bind_window(window.surface);
+        self.shared
+            .context
+            .bind_window(window.surface, || unsafe { gl.flush() });
         unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
         if window.linear_writes() {
             unsafe { gl.disable(glow::FRAMEBUFFER_SRGB) };
