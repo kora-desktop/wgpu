@@ -693,6 +693,9 @@ pub struct Surface {
     /// Whether the hosting window has been visible at some point, see `acquire_texture`.
     #[cfg(target_os = "macos")]
     has_been_visible: atomic::AtomicBool,
+    /// Drawables acquired and not yet on screen (or dropped): `nextDrawable` blocks once all
+    /// but the one on screen are, see [`Surface::drawable_would_wait`].
+    queued_drawables: Arc<atomic::AtomicUsize>,
 }
 
 unsafe impl Send for Surface {}
@@ -849,7 +852,7 @@ impl crate::Queue for Queue {
     }
     unsafe fn present(
         &self,
-        _surface: &Surface,
+        target: &Surface,
         texture: SurfaceTexture,
         _damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), crate::SurfaceError> {
@@ -858,6 +861,18 @@ impl crate::Queue for Queue {
             // because we immediately commit this buffer.
             let command_buffer = self.shared.raw.commandBuffer().unwrap();
             command_buffer.setLabel(Some(ns_string!("(wgpu internal) Present")));
+
+            let queued = Arc::clone(&target.queued_drawables);
+            let on_screen =
+                block2::RcBlock::new(move |_drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                    surface::release_queued(&queued);
+                });
+            // Runs once the drawable is on screen, or dropped without being shown.
+            unsafe {
+                texture
+                    .drawable
+                    .addPresentedHandler(block2::RcBlock::as_ptr(&on_screen))
+            };
 
             // https://developer.apple.com/documentation/quartzcore/cametallayer/1478157-presentswithtransaction?language=objc
             if !texture.present_with_transaction {

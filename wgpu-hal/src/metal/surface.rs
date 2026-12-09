@@ -40,7 +40,20 @@ impl super::Surface {
             extent: RwLock::new(wgt::Extent3d::default()),
             #[cfg(target_os = "macos")]
             has_been_visible: wgpu_sync::atomic::AtomicBool::new(false),
+            queued_drawables: alloc::sync::Arc::new(wgpu_sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    /// Whether `nextDrawable` would wait now: every drawable but the one on screen is queued
+    /// for the display. A caller that must not block (a frame on the main thread while a
+    /// ProMotion screen still runs slowly) can skip the frame and try on the next vsync.
+    pub fn drawable_would_wait(&self) -> bool {
+        let max = self.render_layer.lock().maximumDrawableCount();
+        would_wait(
+            self.queued_drawables
+                .load(wgpu_sync::atomic::Ordering::Acquire),
+            max,
+        )
     }
 
     pub fn from_layer(layer: &CAMetalLayer) -> Self {
@@ -402,6 +415,8 @@ impl crate::Surface for super::Surface {
             Some(pair) => pair,
             None => return Err(crate::SurfaceError::Timeout),
         };
+        self.queued_drawables
+            .fetch_add(1, wgpu_sync::atomic::Ordering::AcqRel);
 
         let swapchain_format = self.swapchain_format.read().unwrap();
         let extent = self.extent.read();
@@ -430,5 +445,47 @@ impl crate::Surface for super::Surface {
         })
     }
 
-    unsafe fn discard_texture(&self, _texture: super::SurfaceTexture) {}
+    unsafe fn discard_texture(&self, _texture: super::SurfaceTexture) {
+        release_queued(&self.queued_drawables);
+    }
+}
+
+/// One queued drawable reached the screen or was dropped.
+pub(super) fn release_queued(queued: &wgpu_sync::atomic::AtomicUsize) {
+    use wgpu_sync::atomic::Ordering;
+    let mut n = queued.load(Ordering::Acquire);
+    while n > 0 {
+        match queued.compare_exchange_weak(n, n - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(now) => n = now,
+        }
+    }
+}
+
+/// With `queued` drawables waiting for the display and `max` in the layer's pool, one is on
+/// screen, so the next one is free only while `queued + 1 < max`.
+fn would_wait(queued: usize, max: usize) -> bool {
+    queued + 1 >= max
+}
+
+#[cfg(test)]
+mod tests {
+    use super::would_wait;
+
+    #[test]
+    fn waits_once_all_but_the_shown_drawable_are_queued() {
+        assert!(!would_wait(0, 3));
+        assert!(!would_wait(1, 3));
+        assert!(would_wait(2, 3));
+        assert!(would_wait(1, 2));
+        assert!(!would_wait(0, 2));
+    }
+
+    #[test]
+    fn a_drawable_dropped_twice_never_wraps() {
+        let queued = wgpu_sync::atomic::AtomicUsize::new(1);
+        super::release_queued(&queued);
+        super::release_queued(&queued);
+        assert_eq!(queued.load(wgpu_sync::atomic::Ordering::Relaxed), 0);
+    }
 }
