@@ -11,6 +11,19 @@ struct TextureSlotDesc {
     sampler_index: Option<u8>,
 }
 
+/// A pass that draws into a direct-present window.
+#[cfg(gles_egl)]
+#[derive(Clone, Copy)]
+enum WindowPass {
+    /// Into the window's default framebuffer.
+    Direct(super::direct_present::Window),
+    /// Into a stand-in renderbuffer bound at `attachment`, copied back at the end.
+    Detour {
+        window: super::direct_present::Window,
+        attachment: u32,
+    },
+}
+
 pub(super) struct State {
     topology: u32,
     primitive: super::PrimitiveState,
@@ -40,6 +53,8 @@ pub(super) struct State {
     current_immediates_data: [u32; super::MAX_IMMEDIATES],
     end_of_pass_timestamp: Option<glow::Query>,
     clip_distance_count: u32,
+    #[cfg(gles_egl)]
+    window_pass: Option<WindowPass>,
 }
 
 impl Default for State {
@@ -69,6 +84,8 @@ impl Default for State {
             current_immediates_data: [0; super::MAX_IMMEDIATES],
             end_of_pass_timestamp: Default::default(),
             clip_distance_count: Default::default(),
+            #[cfg(gles_egl)]
+            window_pass: None,
         }
     }
 }
@@ -256,6 +273,56 @@ impl super::CommandEncoder {
         if dirty_textures != 0 {
             self.rebind_sampler_states(dirty_textures, 0);
         }
+    }
+}
+
+impl super::CommandEncoder {
+    /// Starts a pass that draws into a direct-present window, if `desc` has one, and returns
+    /// whether it draws into the window's default framebuffer rather than a framebuffer object.
+    #[cfg(gles_egl)]
+    fn begin_window_pass(
+        &mut self,
+        desc: &crate::RenderPassDescriptor<super::QuerySet, super::TextureView>,
+    ) -> bool {
+        let found = desc
+            .color_attachments
+            .iter()
+            .enumerate()
+            .find_map(|(i, at)| match at.as_ref()?.target.view.inner {
+                super::TextureInner::DirectWindow(window) => Some((i, window, at.as_ref()?)),
+                _ => None,
+            });
+        let Some((index, window, at)) = found else {
+            return false;
+        };
+        if index == 0
+            && desc.color_attachments.len() == 1
+            && desc.depth_stencil_attachment.is_none()
+        {
+            self.cmd_buffer.commands.push(C::BindWindow(window));
+            self.state.window_pass = Some(WindowPass::Direct(window));
+            return true;
+        }
+        super::direct_present::note_detour();
+        self.cmd_buffer.commands.push(C::BeginWindowDetour {
+            window,
+            format: at.target.view.format,
+            size: desc.extent,
+            load: !at.ops.contains(crate::AttachmentOps::LOAD_CLEAR),
+        });
+        self.state.window_pass = Some(WindowPass::Detour {
+            window,
+            attachment: glow::COLOR_ATTACHMENT0 + index as u32,
+        });
+        false
+    }
+
+    #[cfg(not(gles_egl))]
+    fn begin_window_pass(
+        &mut self,
+        _desc: &crate::RenderPassDescriptor<super::QuerySet, super::TextureView>,
+    ) -> bool {
+        false
     }
 }
 
@@ -537,6 +604,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         // `COLOR_ATTACHMENT0` to `COLOR_ATTACHMENT31` gives 32 possible color attachments.
         assert!(desc.color_attachments.len() <= 32);
 
+        let direct_window = self.begin_window_pass(desc);
         match desc
             .color_attachments
             .first()
@@ -549,6 +617,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     .commands
                     .push(C::ResetFramebuffer { is_default: true });
             }
+            _ if direct_window => {}
             _ => {
                 // set the framebuffer
                 self.cmd_buffer
@@ -638,7 +707,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
             depth: 0.0..1.0,
         });
 
-        if !rendering_to_external_framebuffer {
+        // The window's draw buffer is `BACK`, which `COLOR_ATTACHMENT0` is not.
+        if !rendering_to_external_framebuffer && !direct_window {
             // set the draw buffers and states
             self.cmd_buffer
                 .commands
@@ -703,6 +773,20 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 dst,
                 size: self.state.render_size,
             });
+        }
+        #[cfg(gles_egl)]
+        match self.state.window_pass.take() {
+            Some(WindowPass::Direct(window)) => {
+                self.cmd_buffer.commands.push(C::ReleaseWindow(window));
+            }
+            Some(WindowPass::Detour { window, attachment }) => {
+                self.cmd_buffer.commands.push(C::EndWindowDetour {
+                    window,
+                    attachment,
+                    size: self.state.render_size,
+                });
+            }
+            None => {}
         }
         if !self.state.invalidate_attachments.is_empty() {
             self.cmd_buffer.commands.push(C::InvalidateAttachments(

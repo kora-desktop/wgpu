@@ -90,6 +90,8 @@ mod device;
 pub use device::ImportTextureError;
 
 ///cbindgen:ignore
+#[cfg(gles_egl)]
+mod direct_present;
 #[cfg(all(not(webgl), any(not(windows), windows_angle)))]
 mod egl;
 #[cfg(all(not(webgl), any(not(windows), windows_angle)))]
@@ -387,6 +389,9 @@ pub struct Queue {
     zero_buffer: glow::Buffer,
     temp_query_results: Mutex<Vec<u64>>,
     draw_buffer_count: AtomicU8,
+    /// Stands in for a window in passes that need a framebuffer object; see `direct_present`.
+    #[cfg(gles_egl)]
+    window_detour: Mutex<Option<direct_present::Detour>>,
     current_index_buffer: Mutex<Option<glow::Buffer>>,
 }
 
@@ -396,6 +401,10 @@ impl Drop for Queue {
         unsafe { gl.delete_framebuffer(self.draw_fbo) };
         unsafe { gl.delete_framebuffer(self.copy_fbo) };
         unsafe { gl.delete_buffer(self.zero_buffer) };
+        #[cfg(gles_egl)]
+        if let Some(detour) = self.window_detour.lock().take() {
+            unsafe { gl.delete_renderbuffer(detour.renderbuffer) };
+        }
     }
 }
 
@@ -437,6 +446,9 @@ pub enum TextureInner {
         raw: glow::Renderbuffer,
     },
     DefaultRenderbuffer,
+    /// A window an EGL swapchain draws into directly; see `direct_present`.
+    #[cfg(gles_egl)]
+    DirectWindow(direct_present::Window),
     Texture {
         raw: glow::Texture,
         target: BindTarget,
@@ -470,6 +482,8 @@ impl TextureInner {
             Self::Renderbuffer { .. } | Self::DefaultRenderbuffer => {
                 panic!("Unexpected renderbuffer");
             }
+            #[cfg(gles_egl)]
+            Self::DirectWindow(_) => panic!("Unexpected window"),
             Self::Texture { raw, target } => (raw, target),
             #[cfg(webgl)]
             Self::ExternalFramebuffer { .. } => panic!("Unexpected external framebuffer"),
@@ -1079,6 +1093,27 @@ enum Command {
     },
     ResetFramebuffer {
         is_default: bool,
+    },
+    /// Draw into a window directly: make it the default framebuffer and bind that.
+    #[cfg(gles_egl)]
+    BindWindow(direct_present::Window),
+    /// The pass drawing into the window ended.
+    #[cfg(gles_egl)]
+    ReleaseWindow(direct_present::Window),
+    /// Copy the window into the detour renderbuffer that stands in for it in this pass.
+    #[cfg(gles_egl)]
+    BeginWindowDetour {
+        window: direct_present::Window,
+        format: wgt::TextureFormat,
+        size: wgt::Extent3d,
+        load: bool,
+    },
+    /// Copy the detour renderbuffer, bound at `attachment`, back into the window.
+    #[cfg(gles_egl)]
+    EndWindowDetour {
+        window: direct_present::Window,
+        attachment: u32,
+        size: wgt::Extent3d,
     },
     BindAttachment {
         attachment: u32,
