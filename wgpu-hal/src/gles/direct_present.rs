@@ -2,45 +2,116 @@
 //!
 //! By default every frame is drawn into an offscreen renderbuffer and blitted, flipped, onto the
 //! window, because the GLSL wgpu generates flips Y so textures keep wgpu's top-left origin. That
-//! blit reads and writes every pixel again. With `WGPU_GLES_DIRECT_PRESENT=1` (or, on Android,
-//! `setprop debug.wgpu.gles_direct_present 1`) frames are drawn into the window as they are, which
-//! leaves them upside down in GL's bottom-left convention, and the compositor is asked to flip them:
-//! on Android through the window's sticky transform, which the EGL driver's own per-frame
-//! `setBuffersTransform` call does not reset. Where no such flip exists the window shows the
-//! frame upside down, so the switch is only honoured on Android unless
-//! `WGPU_GLES_DIRECT_PRESENT=force`.
+//! blit reads and writes every pixel again. A surface opted in with
+//! [`Surface::set_direct_present`](super::Surface::set_direct_present) draws into the window
+//! instead, which leaves frames upside down in GL's bottom-left convention, so it is only used
+//! where the compositor flips them back: on Android, through the window's sticky transform.
+//!
+//! The sticky transform is a private `ANativeWindow::perform` operation, used because the public
+//! ways to get an upright frame do not hold: GL drivers set the window's buffer transform on
+//! every swap, which overwrites `ANativeWindow_setBuffersTransform`, and drawing unflipped into
+//! the window needs the opposite viewport, scissor, winding and `gl_FragCoord` origin for those
+//! passes only, which GLES cannot change for `gl_FragCoord` (`origin_upper_left` is desktop GL).
+//! It is guarded: Android 8 or later, a window backed by a `Surface`, and an accepted call; any
+//! failure keeps the blit.
+//!
+//! `WGPU_GLES_DIRECT_PRESENT` overrides the opt-in for the process: `0` turns it off, `1` on for
+//! every surface, and `force` draws direct on any platform, upside down where nothing flips it,
+//! for tests. On Android, `setprop debug.wgpu.gles_direct_present 0` turns it off for every app.
+//!
+//! The window has no depth or stencil buffer and is a single color attachment, so a pass that
+//! draws into it with a depth attachment or more color attachments draws into a stand-in
+//! renderbuffer ([`Detour`]) that is copied from and back to the window.
 
-use core::ffi;
+use core::{
+    ffi,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
-/// What the switch asks for.
+/// A window a swapchain draws into directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Request {
+pub struct Window {
+    pub(super) surface: khronos_egl::Surface,
+    /// The adapter turned `FRAMEBUFFER_SRGB` on.
+    pub(super) srgb_toggle: bool,
+    /// The swapchain format has no sRGB encoding.
+    pub(super) linear: bool,
+}
+
+impl Window {
+    /// Whether `FRAMEBUFFER_SRGB` goes off while drawing into the window, since desktop GL
+    /// would encode writes to a linear format on an sRGB-capable window.
+    pub(super) fn linear_writes(&self) -> bool {
+        self.srgb_toggle && self.linear
+    }
+}
+
+/// The renderbuffer that stands in for a window in passes that need a framebuffer object.
+#[derive(Debug)]
+pub(super) struct Detour {
+    pub(super) renderbuffer: glow::Renderbuffer,
+    pub(super) format: wgt::TextureFormat,
+    pub(super) size: (u32, u32),
+}
+
+/// Logs, once per process, that a pass needed the [`Detour`].
+pub(super) fn note_detour() {
+    static NOTED: AtomicBool = AtomicBool::new(false);
+    if !NOTED.swap(true, Ordering::Relaxed) {
+        log::warn!(
+            "direct present: a pass draws into the window with a depth attachment or several \
+             color attachments; it draws offscreen and is copied to the window"
+        );
+    }
+}
+
+/// A switch's value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Switch {
+    Unset,
     Off,
-    /// Direct where the compositor can flip the frame.
     On,
-    /// Direct everywhere, upside down where nothing flips it (tests and benches).
     Force,
 }
 
-pub(super) fn parse(value: Option<&str>) -> Request {
+pub(super) fn parse(value: Option<&str>) -> Switch {
     match value.map(str::trim) {
-        Some("1" | "true" | "on") => Request::On,
-        Some("force") => Request::Force,
-        _ => Request::Off,
+        Some("0" | "false" | "off") => Switch::Off,
+        Some("1" | "true" | "on") => Switch::On,
+        Some("force") => Switch::Force,
+        _ => Switch::Unset,
     }
 }
 
-pub(super) fn request() -> Request {
-    let env = std::env::var("WGPU_GLES_DIRECT_PRESENT").ok();
-    if env.is_some() {
-        return parse(env.as_deref());
+/// What a surface asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Want {
+    Blit,
+    /// Direct where the compositor can flip the frame.
+    Direct,
+    /// Direct everywhere, upside down where nothing flips it.
+    Force,
+}
+
+/// Combines the surface's opt-in, the process switch and the system-wide switch, which can
+/// only turn it off.
+pub(super) fn decide(opted_in: bool, process: Switch, system: Switch) -> Want {
+    match (process, system) {
+        (Switch::Force, _) => Want::Force,
+        (Switch::Off, _) | (_, Switch::Off) => Want::Blit,
+        (Switch::On, _) => Want::Direct,
+        _ if opted_in => Want::Direct,
+        _ => Want::Blit,
     }
+}
+
+pub(super) fn want(opted_in: bool) -> Want {
+    let process = parse(std::env::var("WGPU_GLES_DIRECT_PRESENT").ok().as_deref());
     #[cfg(target_os = "android")]
-    {
-        return parse(android::property("debug.wgpu.gles_direct_present").as_deref());
-    }
-    #[allow(unreachable_code)]
-    Request::Off
+    let system = parse(android::property("debug.wgpu.gles_direct_present").as_deref());
+    #[cfg(not(target_os = "android"))]
+    let system = Switch::Unset;
+    decide(opted_in, process, system)
 }
 
 /// A damage rectangle in wgpu's top-left convention, as EGL's bottom-left `[x, y, w, h]`.
@@ -63,13 +134,18 @@ pub(super) fn egl_damage(rect: &wgt::Rect<u32>, height: u32, direct: bool) -> [f
 
 /// Asks the compositor to flip every frame queued to `window` vertically.
 ///
-/// Returns whether it could; the caller falls back to the blit when it cannot.
+/// Returns whether it could; the caller keeps the blit when it cannot.
 ///
 /// # Safety
 ///
 /// `window` must be a live `ANativeWindow`.
 #[cfg(target_os = "android")]
 pub(super) unsafe fn flip_window(window: *mut ffi::c_void) -> bool {
+    let api = android::api_level();
+    if api < android::MIN_API_LEVEL {
+        log::info!("direct present: Android API {api}, keeping the blit");
+        return false;
+    }
     unsafe { android::set_sticky_transform(window.cast(), android::TRANSFORM_FLIP_V) }
 }
 
@@ -92,11 +168,16 @@ pub(super) unsafe fn unflip_window(window: *mut ffi::c_void) {
 mod android {
     use core::ffi;
 
-    // From AOSP `system/window.h`: the layout of `ANativeWindow` up to `perform`, which is
-    // part of the vendor ABI, and the private sticky-transform operation `Surface` implements.
-    // `Surface::queueBuffer` sends `transform ^ stickyTransform`, so the driver setting the
-    // plain transform each frame leaves the flip in place.
+    /// Android 8, from which the `ANativeWindow` layout below is part of the stable vendor ABI.
+    pub(super) const MIN_API_LEVEL: u32 = 26;
+
+    // From AOSP `system/window.h`: the layout of `ANativeWindow` up to `perform`, and the
+    // private sticky-transform operation `Surface` implements. `Surface::queueBuffer` sends
+    // `transform ^ stickyTransform`, so the driver setting the plain transform each frame
+    // leaves the flip in place.
     const NATIVE_WINDOW_SET_BUFFERS_STICKY_TRANSFORM: ffi::c_int = 17;
+    const NATIVE_WINDOW_CONCRETE_TYPE: ffi::c_int = 5;
+    const NATIVE_WINDOW_SURFACE: ffi::c_int = 1;
     pub(super) const TRANSFORM_FLIP_V: ffi::c_int = 2;
     const ANDROID_NATIVE_WINDOW_MAGIC: ffi::c_int = ((b'_' as ffi::c_int) << 24)
         | ((b'w' as ffi::c_int) << 16)
@@ -125,7 +206,13 @@ mod android {
         dequeue_buffer_deprecated: *const ffi::c_void,
         lock_buffer_deprecated: *const ffi::c_void,
         queue_buffer_deprecated: *const ffi::c_void,
-        query: *const ffi::c_void,
+        query: Option<
+            unsafe extern "C" fn(
+                window: *const NativeWindow,
+                what: ffi::c_int,
+                value: *mut ffi::c_int,
+            ) -> ffi::c_int,
+        >,
         perform: Option<
             unsafe extern "C" fn(
                 window: *mut NativeWindow,
@@ -135,6 +222,7 @@ mod android {
         >,
     }
 
+    /// Sets the sticky transform of a window backed by a `Surface`; returns whether it took.
     pub(super) unsafe fn set_sticky_transform(
         window: *mut NativeWindow,
         transform: ffi::c_int,
@@ -147,9 +235,18 @@ mod android {
             log::warn!("direct present: not an ANativeWindow, keeping the blit");
             return false;
         }
-        let Some(perform) = native.perform else {
+        let (Some(query), Some(perform)) = (native.query, native.perform) else {
             return false;
         };
+        let mut concrete_type = -1;
+        let status = unsafe { query(window, NATIVE_WINDOW_CONCRETE_TYPE, &mut concrete_type) };
+        if status != 0 || concrete_type != NATIVE_WINDOW_SURFACE {
+            log::warn!(
+                "direct present: window type {concrete_type} ({status}) is not a Surface, \
+                 keeping the blit"
+            );
+            return false;
+        }
         let status = unsafe {
             perform(
                 window,
@@ -178,6 +275,12 @@ mod android {
         let value = unsafe { ffi::CStr::from_ptr(value.as_ptr()) };
         Some(value.to_string_lossy().into_owned())
     }
+
+    pub(super) fn api_level() -> u32 {
+        property("ro.build.version.sdk")
+            .and_then(|level| level.trim().parse().ok())
+            .unwrap_or(0)
+    }
 }
 
 #[cfg(test)]
@@ -186,12 +289,26 @@ mod tests {
 
     #[test]
     fn parses_the_switch() {
-        assert_eq!(parse(None), Request::Off);
-        assert_eq!(parse(Some("")), Request::Off);
-        assert_eq!(parse(Some("0")), Request::Off);
-        assert_eq!(parse(Some("1")), Request::On);
-        assert_eq!(parse(Some(" 1\n")), Request::On);
-        assert_eq!(parse(Some("force")), Request::Force);
+        assert_eq!(parse(None), Switch::Unset);
+        assert_eq!(parse(Some("")), Switch::Unset);
+        assert_eq!(parse(Some("0")), Switch::Off);
+        assert_eq!(parse(Some("1")), Switch::On);
+        assert_eq!(parse(Some(" 1\n")), Switch::On);
+        assert_eq!(parse(Some("force")), Switch::Force);
+    }
+
+    #[test]
+    fn only_the_surface_or_the_process_turns_it_on() {
+        use Switch::*;
+        assert_eq!(decide(false, Unset, Unset), Want::Blit);
+        assert_eq!(decide(true, Unset, Unset), Want::Direct);
+        // The system-wide switch can only turn it off.
+        assert_eq!(decide(false, Unset, On), Want::Blit);
+        assert_eq!(decide(true, Unset, Off), Want::Blit);
+        assert_eq!(decide(true, Off, Unset), Want::Blit);
+        assert_eq!(decide(false, On, Unset), Want::Direct);
+        assert_eq!(decide(false, On, Off), Want::Blit);
+        assert_eq!(decide(false, Force, Off), Want::Force);
     }
 
     #[test]

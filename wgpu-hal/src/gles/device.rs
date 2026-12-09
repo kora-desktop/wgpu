@@ -1559,6 +1559,8 @@ impl crate::Device for super::Device {
                     unsafe { gl.delete_renderbuffer(raw) };
                 }
                 super::TextureInner::DefaultRenderbuffer => {}
+                #[cfg(gles_egl)]
+                super::TextureInner::DirectWindow(_) => {}
                 super::TextureInner::Texture { raw, .. } => {
                     unsafe { gl.delete_texture(raw) };
                 }

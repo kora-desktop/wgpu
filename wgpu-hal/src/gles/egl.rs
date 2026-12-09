@@ -1,5 +1,11 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
-use core::{ffi, mem::ManuallyDrop, ptr, time::Duration};
+use core::{
+    ffi,
+    mem::ManuallyDrop,
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use glow::HasContext;
 use hashbrown::HashMap;
@@ -190,8 +196,8 @@ struct EglContext {
     display: khronos_egl::Display,
     raw: khronos_egl::Context,
     pbuffer: Option<khronos_egl::Surface>,
-    /// The window surface a direct-present swapchain draws into: made current instead of
-    /// `pbuffer`, so the default framebuffer is that window when commands run.
+    /// The window a direct-present pass last drew into: made current instead of `pbuffer`, so
+    /// the default framebuffer stays that window across submissions.
     draw_surface: Arc<Mutex<Option<khronos_egl::Surface>>>,
 }
 
@@ -246,6 +252,24 @@ impl AdapterContext {
     /// Returns [`None`] if the adapter was externally created.
     pub fn egl_version(&self) -> Option<(i32, i32)> {
         self.egl.as_ref().map(|egl| egl.version)
+    }
+
+    /// Makes `surface` the default framebuffer of the locked context, and of later locks.
+    pub(super) fn bind_window(&self, surface: khronos_egl::Surface) {
+        let Some(egl) = self.egl.as_ref() else {
+            return;
+        };
+        let mut current = egl.draw_surface.lock();
+        if *current == Some(surface) {
+            return;
+        }
+        match egl
+            .instance
+            .make_current(egl.display, Some(surface), Some(surface), Some(egl.raw))
+        {
+            Ok(()) => *current = Some(surface),
+            Err(e) => log::error!("make_current(window) failed: {e}"),
+        }
     }
 
     pub fn raw_context(&self) -> *mut ffi::c_void {
@@ -1284,6 +1308,7 @@ impl crate::Instance for Instance {
             swapchain: RwLock::new(None),
             srgb_kind: inner.srgb_kind,
             swap_buffers_with_damage: inner.swap_buffers_with_damage,
+            direct_present: AtomicBool::new(false),
         })
     }
 
@@ -1425,6 +1450,8 @@ pub struct Swapchain {
     /// The offscreen target blitted to the window; `None` when frames are drawn into the
     /// window directly (see `direct_present`).
     offscreen: Option<(glow::Framebuffer, glow::Renderbuffer)>,
+    /// The window frames are drawn into when there is no `offscreen`.
+    window: Option<super::direct_present::Window>,
     /// The `ANativeWindow` whose sticky transform flips direct frames.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     flipped_window: Option<*mut ffi::c_void>,
@@ -1446,12 +1473,20 @@ pub struct Surface {
     swapchain: RwLock<Option<Swapchain>>,
     srgb_kind: SrgbFrameBufferKind,
     swap_buffers_with_damage: Option<EglSwapBuffersWithDamageFun>,
+    direct_present: AtomicBool,
 }
 
 unsafe impl Send for Surface {}
 unsafe impl Sync for Surface {}
 
 impl Surface {
+    /// Asks to draw frames straight into the window from the next `configure`, without the
+    /// copy into it. Off by default; honoured only where the frame comes out upright, which
+    /// is Android. See the `direct_present` module for the switches that override it.
+    pub fn set_direct_present(&self, enabled: bool) {
+        self.direct_present.store(enabled, Ordering::Relaxed);
+    }
+
     pub(super) unsafe fn present(
         &self,
         _suf_texture: super::Texture,
@@ -1531,10 +1566,10 @@ impl Surface {
         &self,
         config: &crate::SurfaceConfiguration,
     ) -> (bool, Option<*mut ffi::c_void>) {
-        use super::direct_present::{self as dp, Request};
+        use super::direct_present::{self as dp, Want};
 
-        let request = dp::request();
-        if request == Request::Off {
+        let want = dp::want(self.direct_present.load(Ordering::Relaxed));
+        if want == Want::Blit {
             return (false, None);
         }
         if config.format.has_srgb_suffix() && !self.supports_srgb() {
@@ -1548,7 +1583,7 @@ impl Surface {
                 flipped_window = Some(window);
             }
         }
-        let direct = flipped_window.is_some() || request == Request::Force;
+        let direct = flipped_window.is_some() || want == Want::Force;
         log::info!(
             "direct present: {} (flipped by the compositor: {})",
             if direct { "on" } else { "off" },
@@ -1611,7 +1646,13 @@ impl Surface {
                     unsafe { gl.delete_renderbuffer(renderbuffer) };
                     unsafe { gl.delete_framebuffer(framebuffer) };
                 } else {
-                    *self.egl.draw_surface.lock() = None;
+                    let mut current = self.egl.draw_surface.lock();
+                    if *current == Some(sc.surface) {
+                        *current = None;
+                        drop(current);
+                        // Off the window before it is destroyed.
+                        self.egl.make_current();
+                    }
                 }
                 #[cfg(target_os = "android")]
                 if let Some(window) = sc.flipped_window {
@@ -1797,12 +1838,18 @@ impl crate::Surface for Surface {
         let format_desc = device.shared.describe_texture_format(config.format);
         let (direct, flipped_window) = unsafe { self.choose_direct_present(config) };
         if direct {
-            *self.egl.draw_surface.lock() = Some(surface);
+            let window = super::direct_present::Window {
+                surface,
+                srgb_toggle: !device.shared.es
+                    && !matches!(self.srgb_kind, SrgbFrameBufferKind::None),
+                linear: !config.format.has_srgb_suffix(),
+            };
             let mut swapchain = self.swapchain.write();
             *swapchain = Some(Swapchain {
                 surface,
                 wl_window,
                 offscreen: None,
+                window: Some(window),
                 flipped_window,
                 extent: config.extent,
                 format: config.format,
@@ -1847,6 +1894,7 @@ impl crate::Surface for Surface {
             surface,
             wl_window,
             offscreen: Some((framebuffer, renderbuffer)),
+            window: None,
             flipped_window: None,
             extent: config.extent,
             format: config.format,
@@ -1883,9 +1931,10 @@ impl crate::Surface for Surface {
         let sc = swapchain.as_ref().ok_or(crate::SurfaceError::Other(
             "Surface has no swap-chain configured",
         ))?;
-        let inner = match sc.offscreen {
-            Some((_, renderbuffer)) => super::TextureInner::Renderbuffer { raw: renderbuffer },
-            None => super::TextureInner::DefaultRenderbuffer,
+        let inner = match (sc.offscreen, sc.window) {
+            (Some((_, renderbuffer)), _) => super::TextureInner::Renderbuffer { raw: renderbuffer },
+            (None, Some(window)) => super::TextureInner::DirectWindow(window),
+            (None, None) => unreachable!("a swapchain draws offscreen or into its window"),
         };
         let texture = super::Texture {
             inner,
