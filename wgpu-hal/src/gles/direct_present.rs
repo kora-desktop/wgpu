@@ -25,8 +25,15 @@
 //!
 //! The flip lasts while EGL stays connected to the window. A driver that reconnects on its own,
 //! as ANGLE's Vulkan backend does when it re-creates its swapchain, clears it; every swap checks
-//! that the frame still carried it, and if not the next acquire reports the surface outdated, so
-//! the app configures it again, with the blit from then on.
+//! that the frame still carried it, and if not that present and the next acquire report the
+//! surface outdated, so the app configures it again, with the blit from then on. A context whose
+//! renderer names ANGLE keeps the blit from the start.
+//!
+//! A direct frame needs the window's next buffer before its first draw, where the blit needs it
+//! after its last. When the window's queue is full, taking it waits for the compositor to
+//! release one, and everything the frame draws starts after that wait. So the take is timed
+//! (`Pacing`): after one that waited, frames are drawn offscreen and copied to the window
+//! unflipped, until the window hands buffers out at once again.
 //!
 //! The window has no depth or stencil buffer and is a single color attachment, so a pass that
 //! draws into it with a depth attachment or more color attachments draws into a stand-in
@@ -35,6 +42,7 @@
 use core::{
     ffi,
     sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 
 /// A window a swapchain draws into directly.
@@ -72,6 +80,83 @@ pub(super) fn note_detour() {
              color attachments; it draws offscreen and is copied to the window"
         );
     }
+}
+
+/// Logs, once per process, that a full window queue sent frames offscreen.
+pub(super) fn note_full_queue(wait: Duration) {
+    static NOTED: AtomicBool = AtomicBool::new(false);
+    if !NOTED.swap(true, Ordering::Relaxed) {
+        log::info!(
+            "direct present: the window had no free buffer for {wait:?}; frames draw offscreen \
+             until it has one at once"
+        );
+    }
+}
+
+/// A take of the window's next buffer that lasted this long waited for the compositor.
+///
+/// A take that finds a free buffer returns in under 1 ms; one that waits returns when the
+/// compositor releases a buffer, a few milliseconds into its next frame.
+pub(super) const BUFFER_WAIT: Duration = Duration::from_micros(1500);
+
+/// Decides, frame by frame, whether a direct window is drawn into or copied to.
+#[derive(Debug)]
+pub(super) struct Pacing {
+    /// Frames whose take is not judged: the first ones allocate the window's buffers.
+    warm_up: u8,
+    offscreen: bool,
+    /// Offscreen frames in a row whose take did not wait.
+    free: u8,
+}
+
+impl Default for Pacing {
+    fn default() -> Self {
+        Self {
+            warm_up: Self::WARM_UP,
+            offscreen: false,
+            free: 0,
+        }
+    }
+}
+
+impl Pacing {
+    const WARM_UP: u8 = 8;
+    /// Offscreen frames whose take did not wait before frames draw into the window again.
+    const FREE_FRAMES: u8 = 3;
+
+    /// Whether the next frame is drawn offscreen and copied to the window when presented.
+    pub(super) fn offscreen(&self) -> bool {
+        self.offscreen
+    }
+
+    /// Records how long the presented frame's take of the window's buffer lasted, `None` when
+    /// it was not timed. Returns whether frames go offscreen from now.
+    pub(super) fn presented(&mut self, wait: Option<Duration>) -> bool {
+        let Some(wait) = wait else {
+            return false;
+        };
+        if self.warm_up > 0 {
+            self.warm_up -= 1;
+            return false;
+        }
+        let waited = wait >= BUFFER_WAIT;
+        if !self.offscreen {
+            self.offscreen = waited;
+            self.free = 0;
+            return waited;
+        }
+        self.free = if waited { 0 } else { self.free + 1 };
+        if self.free >= Self::FREE_FRAMES {
+            self.offscreen = false;
+        }
+        false
+    }
+}
+
+/// Whether a context with this `GL_RENDERER` reconnects to its window on its own, which clears
+/// the flip: ANGLE does when it re-creates its swapchain.
+pub(super) fn renderer_reconnects(renderer: &str) -> bool {
+    renderer.contains("ANGLE")
 }
 
 /// A switch's value.
@@ -476,6 +561,81 @@ mod tests {
         assert_eq!(egl_damage(&rect, 100, false), [4, 60, 20, 30]);
         // Direct: GL row y holds wgpu row y; the compositor's flip puts it back on top.
         assert_eq!(egl_damage(&rect, 100, true), [4, 10, 20, 30]);
+    }
+
+    fn ms(tenths: u64) -> Option<Duration> {
+        Some(Duration::from_micros(tenths * 100))
+    }
+
+    fn warm() -> Pacing {
+        let mut pacing = Pacing::default();
+        for _ in 0..Pacing::WARM_UP {
+            assert!(!pacing.presented(ms(40)));
+        }
+        assert!(!pacing.offscreen());
+        pacing
+    }
+
+    #[test]
+    fn the_first_frames_may_wait_for_their_buffers() {
+        let mut pacing = warm();
+        assert!(!pacing.presented(ms(2)));
+        assert!(!pacing.offscreen());
+    }
+
+    #[test]
+    fn a_take_that_waited_sends_the_next_frames_offscreen() {
+        let mut pacing = warm();
+        // What the Motorola traces show: 0.15 ms with a free buffer, 3 ms with a full queue.
+        assert!(!pacing.presented(ms(2)));
+        assert!(pacing.presented(ms(30)));
+        assert!(pacing.offscreen());
+        // Still full: the copy's take waits too, and says so only once.
+        assert!(!pacing.presented(ms(27)));
+        assert!(pacing.offscreen());
+    }
+
+    #[test]
+    fn frames_draw_direct_again_after_takes_that_did_not_wait() {
+        let mut pacing = warm();
+        pacing.presented(ms(30));
+        pacing.presented(ms(2));
+        pacing.presented(ms(2));
+        // One wait starts the count again.
+        pacing.presented(ms(30));
+        for _ in 0..Pacing::FREE_FRAMES - 1 {
+            pacing.presented(ms(2));
+            assert!(pacing.offscreen());
+        }
+        pacing.presented(ms(2));
+        assert!(!pacing.offscreen());
+    }
+
+    #[test]
+    fn a_frame_that_was_not_timed_changes_nothing() {
+        let mut pacing = warm();
+        assert!(!pacing.presented(None));
+        assert!(!pacing.offscreen());
+        pacing.presented(ms(30));
+        for _ in 0..10 {
+            pacing.presented(None);
+        }
+        assert!(pacing.offscreen());
+        // Nor does it count as warm-up.
+        let mut cold = Pacing::default();
+        for _ in 0..20 {
+            cold.presented(None);
+        }
+        assert!(!cold.presented(ms(30)));
+    }
+
+    #[test]
+    fn angle_keeps_the_blit() {
+        assert!(renderer_reconnects(
+            "ANGLE (Samsung Xclipse 940) on Vulkan 1.3.279"
+        ));
+        assert!(!renderer_reconnects("Mali-G57 MC2"));
+        assert!(!renderer_reconnects("PowerVR Rogue GE8320"));
     }
 
     #[test]

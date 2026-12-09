@@ -14,6 +14,7 @@ use wgpu_sync::{Lazy, MappedMutexGuard, Mutex, MutexGuard, RwLock};
 /// The amount of time to wait while trying to obtain a lock to the adapter context
 const CONTEXT_LOCK_TIMEOUT_SECS: u64 = 6;
 
+const EGL_BUFFER_AGE_EXT: i32 = 0x313D;
 const EGL_CONTEXT_FLAGS_KHR: i32 = 0x30FC;
 const EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR: i32 = 0x0001;
 const EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT: i32 = 0x30BF;
@@ -199,9 +200,29 @@ struct EglContext {
     /// The window a direct-present pass last drew into: made current instead of `pbuffer`, so
     /// the default framebuffer stays that window across submissions.
     draw_surface: Arc<Mutex<Option<khronos_egl::Surface>>>,
+    /// Whether the driver tells a window buffer's age, which has it take the buffer.
+    buffer_age: bool,
+    /// How long the last direct pass waited for its window's buffer, for that window's present.
+    window_wait: Arc<Mutex<Option<(khronos_egl::Surface, Duration)>>>,
 }
 
 impl EglContext {
+    /// Has the driver take the next buffer of `surface`, which must be current, and returns the
+    /// time since `start`. Android's own renderer takes its buffer the same way.
+    fn take_window_buffer(
+        &self,
+        surface: khronos_egl::Surface,
+        start: std::time::Instant,
+    ) -> Option<Duration> {
+        if !self.buffer_age {
+            return None;
+        }
+        let _ = self
+            .instance
+            .query_surface(self.display, surface, EGL_BUFFER_AGE_EXT);
+        Some(start.elapsed())
+    }
+
     fn make_current(&self) {
         let surface = (*self.draw_surface.lock()).or(self.pbuffer);
         self.instance
@@ -263,11 +284,18 @@ impl AdapterContext {
         if *current == Some(surface) {
             return;
         }
+        // From here: some drivers take the buffer when the window is made current.
+        let start = std::time::Instant::now();
         match egl
             .instance
             .make_current(egl.display, Some(surface), Some(surface), Some(egl.raw))
         {
-            Ok(()) => *current = Some(surface),
+            Ok(()) => {
+                *current = Some(surface);
+                if let Some(wait) = egl.take_window_buffer(surface, start) {
+                    *egl.window_wait.lock() = Some((surface, wait));
+                }
+            }
             Err(e) => log::error!("make_current(window) failed: {e}"),
         }
     }
@@ -943,6 +971,8 @@ impl Inner {
                 raw: context,
                 pbuffer,
                 draw_surface: Arc::default(),
+                buffer_age: display_extensions.contains("EGL_EXT_buffer_age"),
+                window_wait: Arc::default(),
                 version,
             },
             version,
@@ -1310,6 +1340,7 @@ impl crate::Instance for Instance {
             swap_buffers_with_damage: inner.swap_buffers_with_damage,
             direct_present: AtomicBool::new(false),
             flip_lost: AtomicBool::new(false),
+            pacing: Mutex::new(Default::default()),
         })
     }
 
@@ -1444,14 +1475,52 @@ impl super::Device {
     }
 }
 
+/// Creates the renderbuffer frames are drawn into before they are copied to the window, and the
+/// framebuffer the copy reads it through.
+unsafe fn create_offscreen(
+    gl: &glow::Context,
+    internal_format: u32,
+    extent: wgt::Extent3d,
+) -> Result<(glow::Framebuffer, glow::Renderbuffer), crate::DeviceError> {
+    let renderbuffer = unsafe { gl.create_renderbuffer() }.map_err(|error| {
+        log::error!("Internal swapchain renderbuffer creation failed: {error}");
+        crate::DeviceError::OutOfMemory
+    })?;
+    unsafe { gl.bind_renderbuffer(glow::RENDERBUFFER, Some(renderbuffer)) };
+    unsafe {
+        gl.renderbuffer_storage(
+            glow::RENDERBUFFER,
+            internal_format,
+            extent.width as _,
+            extent.height as _,
+        )
+    };
+    let framebuffer = unsafe { gl.create_framebuffer() }.map_err(|error| {
+        log::error!("Internal swapchain framebuffer creation failed: {error}");
+        crate::DeviceError::OutOfMemory
+    })?;
+    unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer)) };
+    unsafe {
+        gl.framebuffer_renderbuffer(
+            glow::READ_FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::RENDERBUFFER,
+            Some(renderbuffer),
+        )
+    };
+    unsafe { gl.bind_renderbuffer(glow::RENDERBUFFER, None) };
+    unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
+    Ok((framebuffer, renderbuffer))
+}
+
 #[derive(Debug)]
 pub struct Swapchain {
     surface: khronos_egl::Surface,
     wl_window: Option<*mut ffi::c_void>,
-    /// The offscreen target blitted to the window; `None` when frames are drawn into the
-    /// window directly (see `direct_present`).
+    /// The offscreen target blitted to the window. A swapchain with a `window` draws into
+    /// that instead, and has one only once its window made a frame wait (see `direct_present`).
     offscreen: Option<(glow::Framebuffer, glow::Renderbuffer)>,
-    /// The window frames are drawn into when there is no `offscreen`.
+    /// The window frames are drawn into.
     window: Option<super::direct_present::Window>,
     /// The `ANativeWindow` whose sticky transform flips direct frames.
     flipped_window: Option<*mut ffi::c_void>,
@@ -1477,6 +1546,7 @@ pub struct Surface {
     /// The window lost the compositor flip (see `direct_present::window_still_flipped`), so
     /// this surface keeps the blit.
     flip_lost: AtomicBool,
+    pacing: Mutex<super::direct_present::Pacing>,
 }
 
 unsafe impl Send for Surface {}
@@ -1490,9 +1560,15 @@ impl Surface {
         self.direct_present.store(enabled, Ordering::Relaxed);
     }
 
+    /// Whether the last direct frame was shown without the compositor's flip, upside down. The
+    /// next frame is acquired after a new `configure`, so ask for one now.
+    pub fn direct_present_lost(&self) -> bool {
+        self.flip_lost.load(Ordering::Relaxed)
+    }
+
     pub(super) unsafe fn present(
         &self,
-        _suf_texture: super::Texture,
+        suf_texture: super::Texture,
         context: &AdapterContext,
         damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), crate::SurfaceError> {
@@ -1502,6 +1578,23 @@ impl Surface {
             "Surface has no swap-chain configured",
         ))?;
 
+        // Until a pass draws into the window again: a driver may dequeue the next buffer when
+        // the window is made current, which would block uploads for the next frame on it.
+        // First, so a failure below does not leave the window to later locks.
+        {
+            let mut current = self.egl.draw_surface.lock();
+            if *current == Some(sc.surface) {
+                *current = None;
+            }
+        }
+        let mut wait = self
+            .egl
+            .window_wait
+            .lock()
+            .take()
+            .and_then(|(surface, wait)| (surface == sc.surface).then_some(wait));
+
+        let start = std::time::Instant::now();
         self.egl
             .instance
             .make_current(
@@ -1515,21 +1608,18 @@ impl Surface {
                 crate::SurfaceError::Lost
             })?;
 
-        if let Some((framebuffer, _)) = sc.offscreen {
-            unsafe { self.blit_to_window(&gl, sc, framebuffer) };
-        } else {
-            // Until a pass draws into the window again: a driver may dequeue the next buffer when
-            // the window is made current, which would block uploads for the next frame on it.
-            // Before the swap, so a failed swap does not leave the window to later locks.
-            let mut current = self.egl.draw_surface.lock();
-            if *current == Some(sc.surface) {
-                *current = None;
+        let drawn_offscreen = !matches!(suf_texture.inner, super::TextureInner::DirectWindow(_));
+        if let (true, Some((framebuffer, _))) = (drawn_offscreen, sc.offscreen) {
+            if sc.window.is_some() {
+                wait = self.egl.take_window_buffer(sc.surface, start);
             }
+            // A direct window is flipped by the compositor, so its copy is not.
+            unsafe { self.blit_to_window(&gl, sc, framebuffer, sc.window.is_none()) };
         }
 
         match self.swap_buffers_with_damage {
             Some(swap_with_damage) if !damage_rects.is_empty() => {
-                let direct = sc.offscreen.is_none();
+                let direct = sc.window.is_some();
                 let rects = damage_rects
                     .iter()
                     .flat_map(|rect| {
@@ -1560,9 +1650,32 @@ impl Surface {
                     })?;
             }
         }
+        let mut flip_lost = false;
         if let Some(window) = sc.flipped_window {
             if !unsafe { super::direct_present::window_still_flipped(window) } {
                 self.flip_lost.store(true, Ordering::Relaxed);
+                flip_lost = true;
+            }
+        }
+        let needs_offscreen = sc.window.is_some() && {
+            let mut pacing = self.pacing.lock();
+            if pacing.presented(wait) {
+                super::direct_present::note_full_queue(wait.unwrap_or_default());
+            }
+            pacing.offscreen() && sc.offscreen.is_none()
+        };
+        let (internal_format, extent) = (sc.format_desc.internal, sc.extent);
+        drop(swapchain);
+        if needs_offscreen {
+            match unsafe { create_offscreen(&gl, internal_format, extent) } {
+                Ok(offscreen) => match self.swapchain.write().as_mut() {
+                    Some(sc) if sc.offscreen.is_none() => sc.offscreen = Some(offscreen),
+                    _ => {
+                        unsafe { gl.delete_framebuffer(offscreen.0) };
+                        unsafe { gl.delete_renderbuffer(offscreen.1) };
+                    }
+                },
+                Err(_) => log::warn!("direct present: no offscreen target, frames stay direct"),
             }
         }
         self.egl
@@ -1573,6 +1686,10 @@ impl Surface {
                 crate::SurfaceError::Lost
             })?;
 
+        if flip_lost {
+            // The app is told now, not only when it next draws.
+            return Err(crate::SurfaceError::Outdated);
+        }
         Ok(())
     }
 
@@ -1581,11 +1698,16 @@ impl Surface {
     unsafe fn choose_direct_present(
         &self,
         config: &crate::SurfaceConfiguration,
+        renderer: &str,
     ) -> (bool, Option<*mut ffi::c_void>) {
         use super::direct_present::{self as dp, Want};
 
         let want = dp::want(self.direct_present.load(Ordering::Relaxed));
         if want == Want::Blit {
+            return (false, None);
+        }
+        if want != Want::Force && dp::renderer_reconnects(renderer) {
+            log::info!("direct present: {renderer} reconnects to its window, keeping the blit");
             return (false, None);
         }
         if config.format.has_srgb_suffix() && !self.supports_srgb() {
@@ -1610,14 +1732,17 @@ impl Surface {
         (direct, flipped_window)
     }
 
-    /// Copies the offscreen frame onto the window, flipped: GL's presentation is not flipped,
-    /// but main rendering is, as the shaders Y-flip their output positions.
+    /// Copies the offscreen frame onto the window. With `flip` it is flipped: GL's presentation
+    /// is not flipped, but main rendering is, as the shaders Y-flip their output positions.
     unsafe fn blit_to_window(
         &self,
         gl: &glow::Context,
         sc: &Swapchain,
         framebuffer: glow::Framebuffer,
+        flip: bool,
     ) {
+        let height = sc.extent.height as i32;
+        let (src_y0, src_y1) = if flip { (height, 0) } else { (0, height) };
         unsafe { gl.disable(glow::SCISSOR_TEST) };
         unsafe { gl.color_mask(true, true, true, true) };
 
@@ -1634,13 +1759,13 @@ impl Surface {
         unsafe {
             gl.blit_framebuffer(
                 0,
-                sc.extent.height as i32,
+                src_y0,
                 sc.extent.width as i32,
-                0,
+                src_y1,
                 0,
                 0,
                 sc.extent.width as i32,
-                sc.extent.height as i32,
+                height,
                 glow::COLOR_BUFFER_BIT,
                 glow::NEAREST,
             )
@@ -1698,8 +1823,16 @@ impl crate::Surface for Surface {
         use raw_window_handle::RawWindowHandle as Rwh;
 
         let old = unsafe { self.unconfigure_impl(device) };
+        *self.pacing.lock() = Default::default();
+        let renderer = unsafe {
+            device
+                .shared
+                .context
+                .lock()
+                .get_parameter_string(glow::RENDERER)
+        };
         // Before EGL connects to a new window, so the flip keeps the window's transform hint.
-        let (direct, flipped_window) = unsafe { self.choose_direct_present(config) };
+        let (direct, flipped_window) = unsafe { self.choose_direct_present(config, &renderer) };
         let (surface, wl_window) = match old {
             Some((sc, wl_window)) => {
                 #[cfg(unix)]
@@ -1879,34 +2012,8 @@ impl crate::Surface for Surface {
         }
 
         let gl = &device.shared.context.lock();
-        let renderbuffer = unsafe { gl.create_renderbuffer() }.map_err(|error| {
-            log::error!("Internal swapchain renderbuffer creation failed: {error}");
-            crate::DeviceError::OutOfMemory
-        })?;
-        unsafe { gl.bind_renderbuffer(glow::RENDERBUFFER, Some(renderbuffer)) };
-        unsafe {
-            gl.renderbuffer_storage(
-                glow::RENDERBUFFER,
-                format_desc.internal,
-                config.extent.width as _,
-                config.extent.height as _,
-            )
-        };
-        let framebuffer = unsafe { gl.create_framebuffer() }.map_err(|error| {
-            log::error!("Internal swapchain framebuffer creation failed: {error}");
-            crate::DeviceError::OutOfMemory
-        })?;
-        unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer)) };
-        unsafe {
-            gl.framebuffer_renderbuffer(
-                glow::READ_FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::RENDERBUFFER,
-                Some(renderbuffer),
-            )
-        };
-        unsafe { gl.bind_renderbuffer(glow::RENDERBUFFER, None) };
-        unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
+        let (framebuffer, renderbuffer) =
+            unsafe { create_offscreen(gl, format_desc.internal, config.extent) }?;
 
         let mut swapchain = self.swapchain.write();
         *swapchain = Some(Swapchain {
@@ -1955,8 +2062,13 @@ impl crate::Surface for Surface {
             return Err(crate::SurfaceError::Outdated);
         }
         let inner = match (sc.offscreen, sc.window) {
-            (Some((_, renderbuffer)), _) => super::TextureInner::Renderbuffer { raw: renderbuffer },
-            (None, Some(window)) => super::TextureInner::DirectWindow(window),
+            (Some((_, renderbuffer)), None) => {
+                super::TextureInner::Renderbuffer { raw: renderbuffer }
+            }
+            (Some((_, renderbuffer)), Some(_)) if self.pacing.lock().offscreen() => {
+                super::TextureInner::Renderbuffer { raw: renderbuffer }
+            }
+            (_, Some(window)) => super::TextureInner::DirectWindow(window),
             (None, None) => unreachable!("a swapchain draws offscreen or into its window"),
         };
         let texture = super::Texture {
