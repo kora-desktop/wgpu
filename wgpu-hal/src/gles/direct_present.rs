@@ -3,7 +3,7 @@
 //! By default every frame is drawn into an offscreen renderbuffer and blitted, flipped, onto the
 //! window, because the GLSL wgpu generates flips Y so textures keep wgpu's top-left origin. That
 //! blit reads and writes every pixel again. A surface opted in with
-//! [`Surface::set_direct_present`](super::Surface::set_direct_present) draws into the window
+//! `egl::Surface::set_direct_present` draws into the window
 //! instead, which leaves frames upside down in GL's bottom-left convention, so it is only used
 //! where the compositor flips them back: on Android, through the window's sticky transform.
 //!
@@ -21,7 +21,7 @@
 //!
 //! The window has no depth or stencil buffer and is a single color attachment, so a pass that
 //! draws into it with a depth attachment or more color attachments draws into a stand-in
-//! renderbuffer ([`Detour`]) that is copied from and back to the window.
+//! renderbuffer (`Detour`) that is copied from and back to the window.
 
 use core::{
     ffi,
