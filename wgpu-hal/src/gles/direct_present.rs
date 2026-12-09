@@ -20,6 +20,13 @@
 //! `WGPU_GLES_DIRECT_PRESENT` overrides the opt-in for the process: `0` turns it off, `1` on for
 //! every surface, and `force` draws direct on any platform, upside down where nothing flips it,
 //! for tests. On Android, `setprop debug.wgpu.gles_direct_present 0` turns it off for every app.
+//! Both are read when a surface is configured, so a running app needs a force-stop to see a
+//! changed property.
+//!
+//! The flip lasts while EGL stays connected to the window. A driver that reconnects on its own,
+//! as ANGLE's Vulkan backend does when it re-creates its swapchain, clears it; every swap checks
+//! that the frame still carried it, and if not the next acquire reports the surface outdated, so
+//! the app configures it again, with the blit from then on.
 //!
 //! The window has no depth or stencil buffer and is a single color attachment, so a pass that
 //! draws into it with a depth attachment or more color attachments draws into a stand-in
@@ -187,6 +194,35 @@ pub(super) unsafe fn flip_window(_window: *mut ffi::c_void) -> bool {
     false
 }
 
+/// Whether the last frame queued to a window flipped by [`flip_window`] still carried the flip.
+///
+/// Reconnecting to the window clears it, and some drivers reconnect on their own: ANGLE's
+/// Vulkan backend does when it re-creates its swapchain after a rotation or resize.
+#[cfg(any(target_os = "android", test))]
+fn flip_kept(sticky: Option<u32>) -> bool {
+    sticky == Some(TRANSFORM_FLIP_V)
+}
+
+/// Checks after a swap that `window` is still flipped; the caller goes back to the blit if not.
+///
+/// # Safety
+///
+/// `window` must be a live `ANativeWindow` [`flip_window`] accepted.
+#[cfg(target_os = "android")]
+pub(super) unsafe fn window_still_flipped(window: *mut ffi::c_void) -> bool {
+    let sticky = unsafe { android::sticky_transform(window.cast()) };
+    let kept = flip_kept(sticky);
+    if !kept {
+        log::warn!("direct present: the window lost its flip ({sticky:?}), going back to the blit");
+    }
+    kept
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) unsafe fn window_still_flipped(_window: *mut ffi::c_void) -> bool {
+    true
+}
+
 /// Undoes [`flip_window`] before the window goes back to the blit.
 ///
 /// # Safety
@@ -215,6 +251,7 @@ mod android {
     const NATIVE_WINDOW_SET_BUFFERS_STICKY_TRANSFORM: ffi::c_int = 17;
     const NATIVE_WINDOW_CONCRETE_TYPE: ffi::c_int = 5;
     const NATIVE_WINDOW_TRANSFORM_HINT: ffi::c_int = 8;
+    const NATIVE_WINDOW_STICKY_TRANSFORM: ffi::c_int = 11;
     const NATIVE_WINDOW_SURFACE: ffi::c_int = 1;
     const ANDROID_NATIVE_WINDOW_MAGIC: ffi::c_int = ((b'_' as ffi::c_int) << 24)
         | ((b'w' as ffi::c_int) << 16)
@@ -303,6 +340,15 @@ mod android {
         let mut hint = 0;
         let status = unsafe { query(window, NATIVE_WINDOW_TRANSFORM_HINT, &mut hint) };
         (status == 0).then_some(hint as u32)
+    }
+
+    /// The sticky transform of the last buffer queued to the window, which the window's
+    /// `BufferQueue` answers.
+    pub(super) unsafe fn sticky_transform(window: *mut NativeWindow) -> Option<u32> {
+        let query = unsafe { (*window).query }?;
+        let mut sticky = 0;
+        let status = unsafe { query(window, NATIVE_WINDOW_STICKY_TRANSFORM, &mut sticky) };
+        (status == 0).then_some(sticky as u32)
     }
 
     unsafe extern "C" {
@@ -430,5 +476,15 @@ mod tests {
         assert_eq!(egl_damage(&rect, 100, false), [4, 60, 20, 30]);
         // Direct: GL row y holds wgpu row y; the compositor's flip puts it back on top.
         assert_eq!(egl_damage(&rect, 100, true), [4, 10, 20, 30]);
+    }
+
+    #[test]
+    fn a_frame_without_the_flip_goes_back_to_the_blit() {
+        assert!(flip_kept(Some(TRANSFORM_FLIP_V)));
+        // Reconnecting clears the sticky transform.
+        assert!(!flip_kept(Some(0)));
+        // A window that cannot say keeps the blit too.
+        assert!(!flip_kept(None));
+        assert!(!flip_kept(Some(TRANSFORM_FLIP_V | TRANSFORM_ROT_90)));
     }
 }

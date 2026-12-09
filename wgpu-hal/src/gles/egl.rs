@@ -1309,6 +1309,7 @@ impl crate::Instance for Instance {
             srgb_kind: inner.srgb_kind,
             swap_buffers_with_damage: inner.swap_buffers_with_damage,
             direct_present: AtomicBool::new(false),
+            flip_lost: AtomicBool::new(false),
         })
     }
 
@@ -1453,7 +1454,6 @@ pub struct Swapchain {
     /// The window frames are drawn into when there is no `offscreen`.
     window: Option<super::direct_present::Window>,
     /// The `ANativeWindow` whose sticky transform flips direct frames.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     flipped_window: Option<*mut ffi::c_void>,
     /// Extent because the window lies
     extent: wgt::Extent3d,
@@ -1474,6 +1474,9 @@ pub struct Surface {
     srgb_kind: SrgbFrameBufferKind,
     swap_buffers_with_damage: Option<EglSwapBuffersWithDamageFun>,
     direct_present: AtomicBool,
+    /// The window lost the compositor flip (see `direct_present::window_still_flipped`), so
+    /// this surface keeps the blit.
+    flip_lost: AtomicBool,
 }
 
 unsafe impl Send for Surface {}
@@ -1514,6 +1517,14 @@ impl Surface {
 
         if let Some((framebuffer, _)) = sc.offscreen {
             unsafe { self.blit_to_window(&gl, sc, framebuffer) };
+        } else {
+            // Until a pass draws into the window again: a driver may dequeue the next buffer when
+            // the window is made current, which would block uploads for the next frame on it.
+            // Before the swap, so a failed swap does not leave the window to later locks.
+            let mut current = self.egl.draw_surface.lock();
+            if *current == Some(sc.surface) {
+                *current = None;
+            }
         }
 
         match self.swap_buffers_with_damage {
@@ -1549,12 +1560,9 @@ impl Surface {
                     })?;
             }
         }
-        if sc.offscreen.is_none() {
-            // Until a pass draws into the window again: a driver may dequeue the next buffer when
-            // the window is made current, which would block uploads for the next frame on it.
-            let mut current = self.egl.draw_surface.lock();
-            if *current == Some(sc.surface) {
-                *current = None;
+        if let Some(window) = sc.flipped_window {
+            if !unsafe { super::direct_present::window_still_flipped(window) } {
+                self.flip_lost.store(true, Ordering::Relaxed);
             }
         }
         self.egl
@@ -1587,7 +1595,9 @@ impl Surface {
         let mut flipped_window = None;
         if let raw_window_handle::RawWindowHandle::AndroidNdk(handle) = self.raw_window_handle {
             let window = handle.a_native_window.as_ptr();
-            if unsafe { dp::flip_window(window) } {
+            if self.flip_lost.load(Ordering::Relaxed) {
+                log::info!("direct present: the window lost its flip before, keeping the blit");
+            } else if unsafe { dp::flip_window(window) } {
                 flipped_window = Some(window);
             }
         }
@@ -1940,6 +1950,10 @@ impl crate::Surface for Surface {
         let sc = swapchain.as_ref().ok_or(crate::SurfaceError::Other(
             "Surface has no swap-chain configured",
         ))?;
+        if sc.flipped_window.is_some() && self.flip_lost.load(Ordering::Relaxed) {
+            // Its frames would show upside down; configuring again picks the blit.
+            return Err(crate::SurfaceError::Outdated);
+        }
         let inner = match (sc.offscreen, sc.window) {
             (Some((_, renderbuffer)), _) => super::TextureInner::Renderbuffer { raw: renderbuffer },
             (None, Some(window)) => super::TextureInner::DirectWindow(window),
