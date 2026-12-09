@@ -1346,13 +1346,23 @@ impl super::Queue {
             } => {
                 unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.draw_fbo)) };
                 unsafe { gl.read_buffer(attachment) };
+                unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.copy_fbo)) };
                 match dst.inner {
+                    // GLES cannot resolve into a framebuffer of another format, which the window
+                    // may be, so the resolve goes into the detour and is copied to the window.
                     #[cfg(gles_egl)]
-                    super::TextureInner::DirectWindow(window) => {
-                        unsafe { self.bind_window(gl, window) };
+                    super::TextureInner::DirectWindow(_) => {
+                        let renderbuffer = unsafe { self.window_detour(gl, dst.format, *size) };
+                        unsafe {
+                            gl.framebuffer_renderbuffer(
+                                glow::DRAW_FRAMEBUFFER,
+                                glow::COLOR_ATTACHMENT0,
+                                glow::RENDERBUFFER,
+                                Some(renderbuffer),
+                            )
+                        };
                     }
                     _ => {
-                        unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.copy_fbo)) };
                         unsafe {
                             self.set_attachment(
                                 gl,
@@ -1382,12 +1392,25 @@ impl super::Queue {
                         glow::NEAREST,
                     )
                 };
-                unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
-                unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.draw_fbo)) };
                 #[cfg(gles_egl)]
                 if let super::TextureInner::DirectWindow(window) = dst.inner {
+                    unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.copy_fbo)) };
+                    unsafe { gl.read_buffer(glow::COLOR_ATTACHMENT0) };
+                    unsafe { self.bind_window(gl, window) };
+                    unsafe { Self::copy_window_pixels(gl, window, *size) };
                     unsafe { self.release_window(gl, window) };
+                    unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.copy_fbo)) };
+                    unsafe {
+                        gl.framebuffer_renderbuffer(
+                            glow::FRAMEBUFFER,
+                            glow::COLOR_ATTACHMENT0,
+                            glow::RENDERBUFFER,
+                            None,
+                        )
+                    };
                 }
+                unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
+                unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.draw_fbo)) };
             }
             #[cfg(gles_egl)]
             C::BindWindow(window) => unsafe { self.bind_window(gl, window) },
