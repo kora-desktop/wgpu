@@ -170,7 +170,7 @@ mod android {
     pub(super) fn property(name: &str) -> Option<alloc::string::String> {
         let name = alloc::ffi::CString::new(name).ok()?;
         // PROP_VALUE_MAX is 92.
-        let mut value = [0 as ffi::c_char; 92];
+        let mut value: [ffi::c_char; 92] = [0; 92];
         let len = unsafe { __system_property_get(name.as_ptr(), value.as_mut_ptr()) };
         if len <= 0 {
             return None;
