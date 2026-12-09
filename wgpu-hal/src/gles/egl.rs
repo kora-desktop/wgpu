@@ -1580,6 +1580,8 @@ impl Surface {
         context: &AdapterContext,
         damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), crate::SurfaceError> {
+        use super::direct_present as dp;
+
         let gl = unsafe { context.get_without_egl_lock() };
         let swapchain = self.swapchain.read();
         let sc = swapchain.as_ref().ok_or(crate::SurfaceError::Other(
@@ -1602,6 +1604,8 @@ impl Surface {
             .take()
             .and_then(|(surface, wait)| (surface == sc.surface).then_some(wait));
 
+        // As in `bind_window`, the clock includes the switch to the window, since a driver may
+        // take its buffer there; submit flushed, so the switch has nothing left to flush.
         let start = std::time::Instant::now();
         self.egl
             .instance
@@ -1616,13 +1620,22 @@ impl Surface {
                 crate::SurfaceError::Lost
             })?;
 
-        let drawn_offscreen = !matches!(suf_texture.inner, super::TextureInner::DirectWindow(_));
-        if let (true, Some((framebuffer, _))) = (drawn_offscreen, sc.offscreen) {
-            if sc.window.is_some() {
+        let drawn = match suf_texture.inner {
+            super::TextureInner::DirectWindow(_) => dp::Target::Window,
+            _ => dp::Target::Offscreen,
+        };
+        match (
+            dp::to_window(sc.window.is_some(), drawn, sc.offscreen.is_some()),
+            sc.offscreen,
+        ) {
+            (dp::ToWindow::FlippedCopy, Some((framebuffer, _))) => unsafe {
+                self.blit_to_window(&gl, sc, framebuffer, true)
+            },
+            (dp::ToWindow::TimedCopy, Some((framebuffer, _))) => {
                 wait = self.egl.take_window_buffer(sc.surface, start);
+                unsafe { self.blit_to_window(&gl, sc, framebuffer, false) };
             }
-            let flip = super::direct_present::copy_flips(sc.window.is_some());
-            unsafe { self.blit_to_window(&gl, sc, framebuffer, flip) };
+            _ => {}
         }
 
         match self.swap_buffers_with_damage {
@@ -1668,9 +1681,9 @@ impl Surface {
         let needs_offscreen = sc.window.is_some() && {
             let mut pacing = self.pacing.lock();
             if pacing.presented(wait) {
-                super::direct_present::note_full_queue(wait.unwrap_or_default());
+                dp::note_full_queue(wait.unwrap_or_default());
             }
-            pacing.offscreen() && sc.offscreen.is_none()
+            pacing.needs_target(sc.offscreen.is_some())
         };
         let (internal_format, extent) = (sc.format_desc.internal, sc.extent);
         drop(swapchain);

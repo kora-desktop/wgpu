@@ -140,9 +140,25 @@ pub(super) fn frame_target(direct: bool, has_offscreen: bool, pacing: &Pacing) -
     }
 }
 
-/// Whether the copy of an offscreen frame flips it: the compositor flips a direct window.
-pub(super) fn copy_flips(direct: bool) -> bool {
-    !direct
+/// How `present` puts a frame on the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ToWindow {
+    /// The frame was drawn into the window.
+    Drawn,
+    /// Copied flipped: GL presents rows the other way. A swapchain without a direct window.
+    FlippedCopy,
+    /// Copied unflipped, as the compositor flips a direct window. This copy's take of the
+    /// window's buffer is the one `Pacing` judges.
+    TimedCopy,
+}
+
+/// How `present` puts a frame drawn into `drawn` on the window of a swapchain.
+pub(super) fn to_window(direct: bool, drawn: Target, has_offscreen: bool) -> ToWindow {
+    match (drawn, has_offscreen) {
+        (Target::Offscreen, true) if direct => ToWindow::TimedCopy,
+        (Target::Offscreen, true) => ToWindow::FlippedCopy,
+        _ => ToWindow::Drawn,
+    }
 }
 
 impl Default for Pacing {
@@ -169,6 +185,11 @@ impl Pacing {
     /// Whether the next frame is drawn offscreen and copied to the window when presented.
     pub(super) fn offscreen(&self) -> bool {
         self.offscreen
+    }
+
+    /// Whether a direct swapchain needs its offscreen target created now.
+    pub(super) fn needs_target(&self, has_offscreen: bool) -> bool {
+        self.offscreen && !has_offscreen
     }
 
     /// Records how long the presented frame's take of the window's buffer lasted, `None` when
@@ -717,9 +738,25 @@ mod tests {
     }
 
     #[test]
-    fn the_copy_into_a_direct_window_is_not_flipped() {
-        assert!(copy_flips(false));
-        assert!(!copy_flips(true));
+    fn only_an_offscreen_frame_is_copied_and_only_a_direct_copy_is_timed() {
+        use {Target::*, ToWindow::*};
+        // The compositor flips a direct window, so its copy must not.
+        assert_eq!(to_window(true, Offscreen, true), TimedCopy);
+        assert_eq!(to_window(false, Offscreen, true), FlippedCopy);
+        // A direct frame drawn while the target exists is not covered by a stale copy.
+        assert_eq!(to_window(true, Window, true), Drawn);
+        assert_eq!(to_window(true, Window, false), Drawn);
+    }
+
+    #[test]
+    fn the_offscreen_target_is_created_once() {
+        let mut pacing = warm();
+        assert!(!pacing.needs_target(false));
+        pacing.presented(ms(30));
+        assert!(pacing.needs_target(false));
+        assert!(!pacing.needs_target(true));
+        spell(&mut pacing);
+        assert!(!pacing.needs_target(false));
     }
 
     #[test]
