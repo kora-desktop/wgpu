@@ -1654,10 +1654,7 @@ impl Surface {
                         self.egl.make_current();
                     }
                 }
-                #[cfg(target_os = "android")]
-                if let Some(window) = sc.flipped_window {
-                    unsafe { super::direct_present::unflip_window(window) };
-                }
+                unsafe { super::direct_present::unflip_window(sc.flipped_window) };
                 Some((sc.surface, sc.wl_window))
             }
             None => None,
@@ -1682,7 +1679,10 @@ impl crate::Surface for Surface {
     ) -> Result<(), crate::SurfaceError> {
         use raw_window_handle::RawWindowHandle as Rwh;
 
-        let (surface, wl_window) = match unsafe { self.unconfigure_impl(device) } {
+        let old = unsafe { self.unconfigure_impl(device) };
+        // Before EGL connects to a new window, so the flip keeps the window's transform hint.
+        let (direct, flipped_window) = unsafe { self.choose_direct_present(config) };
+        let (surface, wl_window) = match old {
             Some((sc, wl_window)) => {
                 #[cfg(unix)]
                 if let Some(window) = wl_window {
@@ -1757,6 +1757,7 @@ impl crate::Surface for Surface {
                             self.wsi.kind,
                             self.raw_window_handle
                         );
+                        unsafe { super::direct_present::unflip_window(flipped_window) };
                         return Err(crate::SurfaceError::Other("incompatible window kind"));
                     }
                 };
@@ -1829,6 +1830,7 @@ impl crate::Surface for Surface {
                     Ok(raw) => (raw, wl_window),
                     Err(e) => {
                         log::warn!("Error in create_window_surface: {e:?}");
+                        unsafe { super::direct_present::unflip_window(flipped_window) };
                         return Err(crate::SurfaceError::Lost);
                     }
                 }
@@ -1836,7 +1838,6 @@ impl crate::Surface for Surface {
         };
 
         let format_desc = device.shared.describe_texture_format(config.format);
-        let (direct, flipped_window) = unsafe { self.choose_direct_present(config) };
         if direct {
             let window = super::direct_present::Window {
                 surface,

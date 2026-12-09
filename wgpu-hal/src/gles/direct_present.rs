@@ -12,8 +12,10 @@
 //! every swap, which overwrites `ANativeWindow_setBuffersTransform`, and drawing unflipped into
 //! the window needs the opposite viewport, scissor, winding and `gl_FragCoord` origin for those
 //! passes only, which GLES cannot change for `gl_FragCoord` (`origin_upper_left` is desktop GL).
-//! It is guarded: Android 8 or later, a window backed by a `Surface`, and an accepted call; any
-//! failure keeps the blit.
+//! It is guarded: Android 8 or later, a window backed by a `Surface`, an accepted call, and a
+//! transform hint without a quarter turn (see `flip_holds`); any failure keeps the blit. The
+//! flip is set before EGL connects to a new window, which keeps the hint the window had: none on
+//! a new window, so drivers do not pre-rotate it.
 //!
 //! `WGPU_GLES_DIRECT_PRESENT` overrides the opt-in for the process: `0` turns it off, `1` on for
 //! every surface, and `force` draws direct on any platform, upside down where nothing flips it,
@@ -132,9 +134,28 @@ pub(super) fn egl_damage(rect: &wgt::Rect<u32>, height: u32, direct: bool) -> [f
     ]
 }
 
+/// Android's `NATIVE_WINDOW_TRANSFORM_*` bits. A transform flips first, then turns.
+#[cfg(any(target_os = "android", test))]
+const TRANSFORM_FLIP_V: u32 = 2;
+#[cfg(any(target_os = "android", test))]
+const TRANSFORM_ROT_90: u32 = 4;
+
+/// Whether a sticky `FLIP_V` turns direct frames upright on a window with this transform hint.
+///
+/// A GL driver may pre-rotate frames by the hint and set it as the buffer transform, and
+/// `Surface` sends that transform XOR the sticky one. Flips apply before the turn, so after a
+/// quarter turn `FLIP_V` flips the shown frame horizontally: the frame ends up rotated 180
+/// degrees. `FLIP_H` would be right there, but mirrors the frame on drivers that ignore the
+/// hint, and the window does not say which kind it has. A half turn needs no change.
+#[cfg(any(target_os = "android", test))]
+fn flip_holds(hint: u32) -> bool {
+    hint & TRANSFORM_ROT_90 == 0
+}
+
 /// Asks the compositor to flip every frame queued to `window` vertically.
 ///
-/// Returns whether it could; the caller keeps the blit when it cannot.
+/// Returns whether it could; the caller keeps the blit when it cannot. Call it before EGL
+/// connects to a new window: `Surface` stops updating the transform hint while the flip is set.
 ///
 /// # Safety
 ///
@@ -146,7 +167,19 @@ pub(super) unsafe fn flip_window(window: *mut ffi::c_void) -> bool {
         log::info!("direct present: Android API {api}, keeping the blit");
         return false;
     }
-    unsafe { android::set_sticky_transform(window.cast(), android::TRANSFORM_FLIP_V) }
+    let window = window.cast();
+    if !unsafe { android::set_sticky_transform(window, TRANSFORM_FLIP_V as ffi::c_int) } {
+        return false;
+    }
+    // Read after the flip is set, which freezes the hint the driver will see.
+    match unsafe { android::transform_hint(window) } {
+        Some(hint) if flip_holds(hint) => true,
+        hint => {
+            log::info!("direct present: window transform hint {hint:?}, keeping the blit");
+            unsafe { android::set_sticky_transform(window, 0) };
+            false
+        }
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -158,10 +191,14 @@ pub(super) unsafe fn flip_window(_window: *mut ffi::c_void) -> bool {
 ///
 /// # Safety
 ///
-/// `window` must be a live `ANativeWindow`.
-#[cfg(target_os = "android")]
-pub(super) unsafe fn unflip_window(window: *mut ffi::c_void) {
-    unsafe { android::set_sticky_transform(window.cast(), 0) };
+/// `window` must be a live `ANativeWindow`, or `None`.
+pub(super) unsafe fn unflip_window(window: Option<*mut ffi::c_void>) {
+    #[cfg(target_os = "android")]
+    if let Some(window) = window {
+        unsafe { android::set_sticky_transform(window.cast(), 0) };
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = window;
 }
 
 #[cfg(target_os = "android")]
@@ -177,8 +214,8 @@ mod android {
     // leaves the flip in place.
     const NATIVE_WINDOW_SET_BUFFERS_STICKY_TRANSFORM: ffi::c_int = 17;
     const NATIVE_WINDOW_CONCRETE_TYPE: ffi::c_int = 5;
+    const NATIVE_WINDOW_TRANSFORM_HINT: ffi::c_int = 8;
     const NATIVE_WINDOW_SURFACE: ffi::c_int = 1;
-    pub(super) const TRANSFORM_FLIP_V: ffi::c_int = 2;
     const ANDROID_NATIVE_WINDOW_MAGIC: ffi::c_int = ((b'_' as ffi::c_int) << 24)
         | ((b'w' as ffi::c_int) << 16)
         | ((b'n' as ffi::c_int) << 8)
@@ -260,6 +297,14 @@ mod android {
         status == 0
     }
 
+    /// The window's transform hint, on a window [`set_sticky_transform`] accepted.
+    pub(super) unsafe fn transform_hint(window: *mut NativeWindow) -> Option<u32> {
+        let query = unsafe { (*window).query }?;
+        let mut hint = 0;
+        let status = unsafe { query(window, NATIVE_WINDOW_TRANSFORM_HINT, &mut hint) };
+        (status == 0).then_some(hint as u32)
+    }
+
     unsafe extern "C" {
         fn __system_property_get(name: *const ffi::c_char, value: *mut ffi::c_char) -> ffi::c_int;
     }
@@ -309,6 +354,68 @@ mod tests {
         assert_eq!(decide(false, On, Unset), Want::Direct);
         assert_eq!(decide(false, On, Off), Want::Blit);
         assert_eq!(decide(false, Force, Off), Want::Force);
+    }
+
+    const TRANSFORM_FLIP_H: u32 = 1;
+    type Matrix = [[i32; 2]; 2];
+    const UPRIGHT: Matrix = [[1, 0], [0, 1]];
+    const ROT_180: u32 = TRANSFORM_FLIP_H | TRANSFORM_FLIP_V;
+    const ROT_270: u32 = ROT_180 | TRANSFORM_ROT_90;
+
+    fn mul(a: Matrix, b: Matrix) -> Matrix {
+        let at = |i: usize, j: usize| a[i][0] * b[0][j] + a[i][1] * b[1][j];
+        [[at(0, 0), at(0, 1)], [at(1, 0), at(1, 1)]]
+    }
+
+    /// AOSP `ui::Transform::set(flags)` without its translation: `FLIP_V`, then `FLIP_H`, then
+    /// `ROT_90` clockwise, on y-down coordinates.
+    fn matrix(flags: u32) -> Matrix {
+        let mut m = UPRIGHT;
+        if flags & TRANSFORM_FLIP_V != 0 {
+            m = mul([[1, 0], [0, -1]], m);
+        }
+        if flags & TRANSFORM_FLIP_H != 0 {
+            m = mul([[-1, 0], [0, 1]], m);
+        }
+        if flags & TRANSFORM_ROT_90 != 0 {
+            m = mul([[0, -1], [1, 0]], m);
+        }
+        m
+    }
+
+    /// How the compositor shows a direct frame (rows bottom-up) that the driver pre-rotated by
+    /// `prerotation`, sent with `Surface`'s `prerotation ^ sticky`.
+    fn shown(prerotation: u32, sticky: u32) -> Matrix {
+        let undo = matrix(prerotation);
+        let undo = [[undo[0][0], undo[1][0]], [undo[0][1], undo[1][1]]];
+        let drawn = mul(undo, matrix(TRANSFORM_FLIP_V));
+        mul(matrix(prerotation ^ sticky), drawn)
+    }
+
+    #[test]
+    fn flip_v_is_upright_without_a_quarter_turn() {
+        for prerotation in [0, ROT_180] {
+            assert!(flip_holds(prerotation));
+            assert_eq!(
+                shown(prerotation, TRANSFORM_FLIP_V),
+                UPRIGHT,
+                "{prerotation}"
+            );
+        }
+        // A driver that ignores a half-turn hint.
+        assert_eq!(shown(0, TRANSFORM_FLIP_V), UPRIGHT);
+    }
+
+    #[test]
+    fn a_quarter_turn_hint_keeps_the_blit() {
+        for hint in [TRANSFORM_ROT_90, ROT_270] {
+            assert!(!flip_holds(hint));
+            // What landscape showed on a PowerVR phone: the pre-rotated frame upside down.
+            assert_eq!(shown(hint, TRANSFORM_FLIP_V), matrix(ROT_180), "{hint}");
+            // FLIP_H is upright on a driver that pre-rotates, mirrored on one that does not.
+            assert_eq!(shown(hint, TRANSFORM_FLIP_H), UPRIGHT, "{hint}");
+            assert_ne!(shown(0, TRANSFORM_FLIP_H), UPRIGHT);
+        }
     }
 
     #[test]
