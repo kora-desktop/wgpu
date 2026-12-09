@@ -190,12 +190,16 @@ struct EglContext {
     display: khronos_egl::Display,
     raw: khronos_egl::Context,
     pbuffer: Option<khronos_egl::Surface>,
+    /// The window surface a direct-present swapchain draws into: made current instead of
+    /// `pbuffer`, so the default framebuffer is that window when commands run.
+    draw_surface: Arc<Mutex<Option<khronos_egl::Surface>>>,
 }
 
 impl EglContext {
     fn make_current(&self) {
+        let surface = (*self.draw_surface.lock()).or(self.pbuffer);
         self.instance
-            .make_current(self.display, self.pbuffer, self.pbuffer, Some(self.raw))
+            .make_current(self.display, surface, surface, Some(self.raw))
             .unwrap();
     }
 
@@ -914,6 +918,7 @@ impl Inner {
                 display,
                 raw: context,
                 pbuffer,
+                draw_surface: Arc::default(),
                 version,
             },
             version,
@@ -1417,8 +1422,12 @@ impl super::Device {
 pub struct Swapchain {
     surface: khronos_egl::Surface,
     wl_window: Option<*mut ffi::c_void>,
-    framebuffer: glow::Framebuffer,
-    renderbuffer: glow::Renderbuffer,
+    /// The offscreen target blitted to the window; `None` when frames are drawn into the
+    /// window directly (see `direct_present`).
+    offscreen: Option<(glow::Framebuffer, glow::Renderbuffer)>,
+    /// The `ANativeWindow` whose sticky transform flips direct frames.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    flipped_window: Option<*mut ffi::c_void>,
     /// Extent because the window lies
     extent: wgt::Extent3d,
     format: wgt::TextureFormat,
@@ -1468,55 +1477,17 @@ impl Surface {
                 crate::SurfaceError::Lost
             })?;
 
-        unsafe { gl.disable(glow::SCISSOR_TEST) };
-        unsafe { gl.color_mask(true, true, true, true) };
-
-        unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
-        unsafe { gl.draw_buffers(&[glow::BACK]) };
-        unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(sc.framebuffer)) };
-
-        if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
-            // Disable sRGB conversions for `glBlitFramebuffer` as behavior does diverge between
-            // drivers and formats otherwise and we want to ensure no sRGB conversions happen.
-            unsafe { gl.disable(glow::FRAMEBUFFER_SRGB) };
+        if let Some((framebuffer, _)) = sc.offscreen {
+            unsafe { self.blit_to_window(&gl, sc, framebuffer) };
         }
-
-        // Note the Y-flipping here. GL's presentation is not flipped,
-        // but main rendering is. Therefore, we Y-flip the output positions
-        // in the shader, and also this blit.
-        unsafe {
-            gl.blit_framebuffer(
-                0,
-                sc.extent.height as i32,
-                sc.extent.width as i32,
-                0,
-                0,
-                0,
-                sc.extent.width as i32,
-                sc.extent.height as i32,
-                glow::COLOR_BUFFER_BIT,
-                glow::NEAREST,
-            )
-        };
-
-        if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
-            unsafe { gl.enable(glow::FRAMEBUFFER_SRGB) };
-        }
-
-        unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
 
         match self.swap_buffers_with_damage {
             Some(swap_with_damage) if !damage_rects.is_empty() => {
-                // EGL uses a bottom-left origin.
+                let direct = sc.offscreen.is_none();
                 let rects = damage_rects
                     .iter()
                     .flat_map(|rect| {
-                        [
-                            rect.x as ffi::c_int,
-                            (sc.extent.height - rect.y - rect.h) as ffi::c_int,
-                            rect.w as ffi::c_int,
-                            rect.h as ffi::c_int,
-                        ]
+                        super::direct_present::egl_damage(rect, sc.extent.height, direct)
                     })
                     .collect::<Vec<ffi::c_int>>();
                 let ok = unsafe {
@@ -1554,6 +1525,81 @@ impl Surface {
         Ok(())
     }
 
+    /// Whether this configuration draws straight into the window, and the Android window
+    /// whose compositor flip was set for it.
+    unsafe fn choose_direct_present(
+        &self,
+        config: &crate::SurfaceConfiguration,
+    ) -> (bool, Option<*mut ffi::c_void>) {
+        use super::direct_present::{self as dp, Request};
+
+        let request = dp::request();
+        if request == Request::Off {
+            return (false, None);
+        }
+        if config.format.has_srgb_suffix() && !self.supports_srgb() {
+            log::warn!("direct present: no sRGB window surface, keeping the blit");
+            return (false, None);
+        }
+        let mut flipped_window = None;
+        if let raw_window_handle::RawWindowHandle::AndroidNdk(handle) = self.raw_window_handle {
+            let window = handle.a_native_window.as_ptr();
+            if unsafe { dp::flip_window(window) } {
+                flipped_window = Some(window);
+            }
+        }
+        let direct = flipped_window.is_some() || request == Request::Force;
+        log::info!(
+            "direct present: {} (flipped by the compositor: {})",
+            if direct { "on" } else { "off" },
+            flipped_window.is_some()
+        );
+        (direct, flipped_window)
+    }
+
+    /// Copies the offscreen frame onto the window, flipped: GL's presentation is not flipped,
+    /// but main rendering is, as the shaders Y-flip their output positions.
+    unsafe fn blit_to_window(
+        &self,
+        gl: &glow::Context,
+        sc: &Swapchain,
+        framebuffer: glow::Framebuffer,
+    ) {
+        unsafe { gl.disable(glow::SCISSOR_TEST) };
+        unsafe { gl.color_mask(true, true, true, true) };
+
+        unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
+        unsafe { gl.draw_buffers(&[glow::BACK]) };
+        unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer)) };
+
+        if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
+            // Disable sRGB conversions for `glBlitFramebuffer` as behavior does diverge between
+            // drivers and formats otherwise and we want to ensure no sRGB conversions happen.
+            unsafe { gl.disable(glow::FRAMEBUFFER_SRGB) };
+        }
+
+        unsafe {
+            gl.blit_framebuffer(
+                0,
+                sc.extent.height as i32,
+                sc.extent.width as i32,
+                0,
+                0,
+                0,
+                sc.extent.width as i32,
+                sc.extent.height as i32,
+                glow::COLOR_BUFFER_BIT,
+                glow::NEAREST,
+            )
+        };
+
+        if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
+            unsafe { gl.enable(glow::FRAMEBUFFER_SRGB) };
+        }
+
+        unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
+    }
+
     unsafe fn unconfigure_impl(
         &self,
         device: &super::Device,
@@ -1561,8 +1607,16 @@ impl Surface {
         let gl = &device.shared.context.lock();
         match self.swapchain.write().take() {
             Some(sc) => {
-                unsafe { gl.delete_renderbuffer(sc.renderbuffer) };
-                unsafe { gl.delete_framebuffer(sc.framebuffer) };
+                if let Some((framebuffer, renderbuffer)) = sc.offscreen {
+                    unsafe { gl.delete_renderbuffer(renderbuffer) };
+                    unsafe { gl.delete_framebuffer(framebuffer) };
+                } else {
+                    *self.egl.draw_surface.lock() = None;
+                }
+                #[cfg(target_os = "android")]
+                if let Some(window) = sc.flipped_window {
+                    unsafe { super::direct_present::unflip_window(window) };
+                }
                 Some((sc.surface, sc.wl_window))
             }
             None => None,
@@ -1741,6 +1795,23 @@ impl crate::Surface for Surface {
         };
 
         let format_desc = device.shared.describe_texture_format(config.format);
+        let (direct, flipped_window) = unsafe { self.choose_direct_present(config) };
+        if direct {
+            *self.egl.draw_surface.lock() = Some(surface);
+            let mut swapchain = self.swapchain.write();
+            *swapchain = Some(Swapchain {
+                surface,
+                wl_window,
+                offscreen: None,
+                flipped_window,
+                extent: config.extent,
+                format: config.format,
+                format_desc,
+                sample_type: wgt::TextureSampleType::Float { filterable: false },
+            });
+            return Ok(());
+        }
+
         let gl = &device.shared.context.lock();
         let renderbuffer = unsafe { gl.create_renderbuffer() }.map_err(|error| {
             log::error!("Internal swapchain renderbuffer creation failed: {error}");
@@ -1775,8 +1846,8 @@ impl crate::Surface for Surface {
         *swapchain = Some(Swapchain {
             surface,
             wl_window,
-            renderbuffer,
-            framebuffer,
+            offscreen: Some((framebuffer, renderbuffer)),
+            flipped_window: None,
             extent: config.extent,
             format: config.format,
             format_desc,
@@ -1812,10 +1883,12 @@ impl crate::Surface for Surface {
         let sc = swapchain.as_ref().ok_or(crate::SurfaceError::Other(
             "Surface has no swap-chain configured",
         ))?;
+        let inner = match sc.offscreen {
+            Some((_, renderbuffer)) => super::TextureInner::Renderbuffer { raw: renderbuffer },
+            None => super::TextureInner::DefaultRenderbuffer,
+        };
         let texture = super::Texture {
-            inner: super::TextureInner::Renderbuffer {
-                raw: sc.renderbuffer,
-            },
+            inner,
             drop_guard: None,
             array_layer_count: 1,
             mip_level_count: 1,

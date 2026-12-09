@@ -1174,7 +1174,15 @@ impl super::Queue {
                     }
                 }
             }
-            C::ResetFramebuffer { is_default } => {
+            C::ResetFramebuffer { is_default, srgb } => {
+                // Desktop GL keeps `FRAMEBUFFER_SRGB` on, which an sRGB-capable window would
+                // apply to a linear format too.
+                if !self.shared.es && is_default && !srgb {
+                    unsafe { gl.disable(glow::FRAMEBUFFER_SRGB) };
+                    self.srgb_writes_off.store(true, Ordering::Relaxed);
+                } else if self.srgb_writes_off.swap(false, Ordering::Relaxed) {
+                    unsafe { gl.enable(glow::FRAMEBUFFER_SRGB) };
+                }
                 if is_default {
                     unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
                 } else {
@@ -1246,17 +1254,21 @@ impl super::Queue {
             } => {
                 unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.draw_fbo)) };
                 unsafe { gl.read_buffer(attachment) };
-                unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.copy_fbo)) };
-                unsafe {
-                    self.set_attachment(
-                        gl,
-                        glow::DRAW_FRAMEBUFFER,
-                        glow::COLOR_ATTACHMENT0,
-                        dst,
-                        None,
-                        1,
-                    )
-                };
+                if matches!(dst.inner, super::TextureInner::DefaultRenderbuffer) {
+                    unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
+                } else {
+                    unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.copy_fbo)) };
+                    unsafe {
+                        self.set_attachment(
+                            gl,
+                            glow::DRAW_FRAMEBUFFER,
+                            glow::COLOR_ATTACHMENT0,
+                            dst,
+                            None,
+                            1,
+                        )
+                    };
+                }
                 // The scissor test clips blits too; the pass's last scissor rect must not
                 // limit the resolve.
                 unsafe { gl.disable(glow::SCISSOR_TEST) };

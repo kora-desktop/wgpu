@@ -1215,6 +1215,7 @@ impl crate::Adapter for super::Adapter {
                 zero_buffer,
                 temp_query_results: Mutex::new(Vec::new()),
                 draw_buffer_count: AtomicU8::new(1),
+                srgb_writes_off: core::sync::atomic::AtomicBool::new(false),
                 current_index_buffer: Mutex::new(None),
             },
         })

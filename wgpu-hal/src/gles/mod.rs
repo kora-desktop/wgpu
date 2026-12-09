@@ -91,6 +91,8 @@ pub use device::ImportTextureError;
 
 ///cbindgen:ignore
 #[cfg(all(not(webgl), any(not(windows), windows_angle)))]
+mod direct_present;
+#[cfg(all(not(webgl), any(not(windows), windows_angle)))]
 mod egl;
 #[cfg(all(not(webgl), any(not(windows), windows_angle)))]
 mod es_functions;
@@ -387,6 +389,8 @@ pub struct Queue {
     zero_buffer: glow::Buffer,
     temp_query_results: Mutex<Vec<u64>>,
     draw_buffer_count: AtomicU8,
+    /// `FRAMEBUFFER_SRGB` was turned off for a linear default framebuffer.
+    srgb_writes_off: core::sync::atomic::AtomicBool,
     current_index_buffer: Mutex<Option<glow::Buffer>>,
 }
 
@@ -1079,6 +1083,8 @@ enum Command {
     },
     ResetFramebuffer {
         is_default: bool,
+        /// Whether the default framebuffer takes sRGB-encoded writes; textures follow their format.
+        srgb: bool,
     },
     BindAttachment {
         attachment: u32,

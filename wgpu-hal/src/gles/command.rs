@@ -541,19 +541,21 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .color_attachments
             .first()
             .filter(|at| at.is_some())
-            .and_then(|at| at.as_ref().map(|at| &at.target.view.inner))
+            .and_then(|at| at.as_ref().map(|at| &at.target.view))
         {
             // default framebuffer (provided externally)
-            Some(&super::TextureInner::DefaultRenderbuffer) => {
-                self.cmd_buffer
-                    .commands
-                    .push(C::ResetFramebuffer { is_default: true });
+            Some(view) if matches!(view.inner, super::TextureInner::DefaultRenderbuffer) => {
+                self.cmd_buffer.commands.push(C::ResetFramebuffer {
+                    is_default: true,
+                    srgb: view.format.has_srgb_suffix(),
+                });
             }
             _ => {
                 // set the framebuffer
-                self.cmd_buffer
-                    .commands
-                    .push(C::ResetFramebuffer { is_default: false });
+                self.cmd_buffer.commands.push(C::ResetFramebuffer {
+                    is_default: false,
+                    srgb: true,
+                });
 
                 for (i, cat) in desc.color_attachments.iter().enumerate() {
                     if let Some(cat) = cat.as_ref() {
