@@ -41,19 +41,53 @@ impl super::Surface {
             #[cfg(target_os = "macos")]
             has_been_visible: wgpu_sync::atomic::AtomicBool::new(false),
             queued_drawables: alloc::sync::Arc::new(wgpu_sync::atomic::AtomicUsize::new(0)),
+            drawable_tracking: wgpu_sync::atomic::AtomicU8::new(TRACKING_OFF),
+            max_drawables: wgpu_sync::atomic::AtomicUsize::new(0),
         }
     }
 
     /// Whether `nextDrawable` would wait now: every drawable but the one on screen is queued
     /// for the display. A caller that must not block (a frame on the main thread while a
     /// ProMotion screen still runs slowly) can skip the frame and try on the next vsync.
+    ///
+    /// The first call starts counting drawables from the next acquire, so a surface nobody
+    /// asks pays nothing. `false` while nothing is counted yet, and always where drawables
+    /// do not report when they are shown (the iOS simulator's lack `addPresentedHandler:`).
     pub fn drawable_would_wait(&self) -> bool {
-        let max = self.render_layer.lock().maximumDrawableCount();
-        would_wait(
-            self.queued_drawables
-                .load(wgpu_sync::atomic::Ordering::Acquire),
-            max,
-        )
+        use wgpu_sync::atomic::Ordering;
+        let _ = self.drawable_tracking.compare_exchange(
+            TRACKING_OFF,
+            TRACKING_ASKED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.drawable_tracking.load(Ordering::Acquire) == TRACKING_ON
+            && would_wait(
+                self.queued_drawables.load(Ordering::Acquire),
+                self.max_drawables.load(Ordering::Acquire),
+            )
+    }
+
+    /// Counts `drawable` as queued once a caller asked [`Self::drawable_would_wait`] and
+    /// drawables can report when they are shown; returns the count to release then.
+    fn count_queued(
+        &self,
+        drawable: &ProtocolObject<dyn CAMetalDrawable>,
+    ) -> Option<alloc::sync::Arc<wgpu_sync::atomic::AtomicUsize>> {
+        use wgpu_sync::atomic::Ordering;
+        let mut tracking = self.drawable_tracking.load(Ordering::Acquire);
+        if tracking == TRACKING_ASKED {
+            tracking = if drawable.respondsToSelector(objc2::sel!(addPresentedHandler:)) {
+                TRACKING_ON
+            } else {
+                TRACKING_UNSUPPORTED
+            };
+            self.drawable_tracking.store(tracking, Ordering::Release);
+        }
+        (tracking == TRACKING_ON).then(|| {
+            self.queued_drawables.fetch_add(1, Ordering::AcqRel);
+            alloc::sync::Arc::clone(&self.queued_drawables)
+        })
     }
 
     pub fn from_layer(layer: &CAMetalLayer) -> Self {
@@ -356,6 +390,10 @@ impl crate::Surface for super::Surface {
 
         // this gets ignored on iOS for certain OS/device combinations (iphone5s iOS 10.3)
         render_layer.setMaximumDrawableCount(config.maximum_frame_latency as usize + 1);
+        self.max_drawables.store(
+            render_layer.maximumDrawableCount(),
+            wgpu_sync::atomic::Ordering::Release,
+        );
         render_layer.setDrawableSize(drawable_size);
         // https://developer.apple.com/documentation/quartzcore/cametallayer/allowsnextdrawabletimeout
         if available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0) {
@@ -415,8 +453,7 @@ impl crate::Surface for super::Surface {
             Some(pair) => pair,
             None => return Err(crate::SurfaceError::Timeout),
         };
-        self.queued_drawables
-            .fetch_add(1, wgpu_sync::atomic::Ordering::AcqRel);
+        let queued = self.count_queued(&drawable);
 
         let swapchain_format = self.swapchain_format.read().unwrap();
         let extent = self.extent.read();
@@ -437,6 +474,7 @@ impl crate::Surface for super::Surface {
             },
             drawable: ProtocolObject::from_retained(drawable),
             present_with_transaction: render_layer.presentsWithTransaction(),
+            queued,
         };
 
         Ok(crate::AcquiredSurfaceTexture {
@@ -445,10 +483,21 @@ impl crate::Surface for super::Surface {
         })
     }
 
-    unsafe fn discard_texture(&self, _texture: super::SurfaceTexture) {
-        release_queued(&self.queued_drawables);
+    unsafe fn discard_texture(&self, texture: super::SurfaceTexture) {
+        if let Some(queued) = texture.queued {
+            release_queued(&queued);
+        }
     }
 }
+
+/// Nobody asked whether a drawable would wait: acquires are not counted.
+const TRACKING_OFF: u8 = 0;
+/// Asked; the next acquire checks that drawables report when they are shown.
+const TRACKING_ASKED: u8 = 1;
+/// Acquires are counted.
+const TRACKING_ON: u8 = 2;
+/// Drawables cannot report when they are shown, so nothing is counted.
+const TRACKING_UNSUPPORTED: u8 = 3;
 
 /// One queued drawable reached the screen or was dropped.
 pub(super) fn release_queued(queued: &wgpu_sync::atomic::AtomicUsize) {
@@ -463,9 +512,10 @@ pub(super) fn release_queued(queued: &wgpu_sync::atomic::AtomicUsize) {
 }
 
 /// With `queued` drawables waiting for the display and `max` in the layer's pool, one is on
-/// screen, so the next one is free only while `queued + 1 < max`.
+/// screen, so the next one is free only while `queued + 1 < max`. A layer not configured
+/// yet (`max` 0) never waits.
 fn would_wait(queued: usize, max: usize) -> bool {
-    queued + 1 >= max
+    max != 0 && queued + 1 >= max
 }
 
 #[cfg(test)]
@@ -479,6 +529,7 @@ mod tests {
         assert!(would_wait(2, 3));
         assert!(would_wait(1, 2));
         assert!(!would_wait(0, 2));
+        assert!(!would_wait(5, 0));
     }
 
     #[test]

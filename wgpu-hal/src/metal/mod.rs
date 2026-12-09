@@ -694,8 +694,13 @@ pub struct Surface {
     #[cfg(target_os = "macos")]
     has_been_visible: atomic::AtomicBool,
     /// Drawables acquired and not yet on screen (or dropped): `nextDrawable` blocks once all
-    /// but the one on screen are, see [`Surface::drawable_would_wait`].
+    /// but the one on screen are, see [`Surface::drawable_would_wait`]. Counted only once a caller
+    /// asked that.
     queued_drawables: Arc<atomic::AtomicUsize>,
+    /// Whether acquires are counted: off until a caller first asks `drawable_would_wait`.
+    drawable_tracking: atomic::AtomicU8,
+    /// The layer's `maximumDrawableCount` as `configure` set it; 0 before.
+    max_drawables: atomic::AtomicUsize,
 }
 
 unsafe impl Send for Surface {}
@@ -708,6 +713,9 @@ pub struct SurfaceTexture {
     // window resizing.
     drawable: Retained<ProtocolObject<dyn MTLDrawable>>,
     present_with_transaction: bool,
+    /// The surface's queued count when this drawable was counted in it, released once the
+    /// drawable is on screen or dropped.
+    queued: Option<Arc<atomic::AtomicUsize>>,
 }
 
 impl crate::DynSurfaceTexture for SurfaceTexture {}
@@ -852,7 +860,7 @@ impl crate::Queue for Queue {
     }
     unsafe fn present(
         &self,
-        target: &Surface,
+        _surface: &Surface,
         texture: SurfaceTexture,
         _damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), crate::SurfaceError> {
@@ -862,17 +870,20 @@ impl crate::Queue for Queue {
             let command_buffer = self.shared.raw.commandBuffer().unwrap();
             command_buffer.setLabel(Some(ns_string!("(wgpu internal) Present")));
 
-            let queued = Arc::clone(&target.queued_drawables);
-            let on_screen =
-                block2::RcBlock::new(move |_drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
-                    surface::release_queued(&queued);
-                });
-            // Runs once the drawable is on screen, or dropped without being shown.
-            unsafe {
-                texture
-                    .drawable
-                    .addPresentedHandler(block2::RcBlock::as_ptr(&on_screen))
-            };
+            if let Some(queued) = texture.queued.clone() {
+                let on_screen = block2::RcBlock::new(
+                    move |_drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                        surface::release_queued(&queued);
+                    },
+                );
+                // Runs once the drawable is on screen, or dropped without being shown. The
+                // drawable responds to it: `acquire_texture` counts only those that do.
+                unsafe {
+                    texture
+                        .drawable
+                        .addPresentedHandler(block2::RcBlock::as_ptr(&on_screen))
+                };
+            }
 
             // https://developer.apple.com/documentation/quartzcore/cametallayer/1478157-presentswithtransaction?language=objc
             if !texture.present_with_transaction {
