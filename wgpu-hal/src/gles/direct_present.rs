@@ -30,20 +30,18 @@
 //! renderer names ANGLE keeps the blit from the start.
 //!
 //! A direct frame needs the window's next buffer before its first draw, where the blit needs it
-//! after its last. When the window's queue is full, taking it waits for the compositor to
-//! release one, and everything the frame draws starts after that wait. So the take is timed
-//! (`Pacing`): after one that waited, frames are drawn offscreen and copied to the window
-//! unflipped, until the window hands buffers out at once again. The copy takes its buffer later
-//! in the frame, so it may not wait where a direct frame would: when direct frames wait again
-//! right after a return, the next offscreen spell is twice as long, up to about a second.
+//! after its last, so taking it is timed (`Pacing`). A take that waited means the window's
+//! queue was full: the compositor held on to the window's buffers. The flip is one cause, as not
+//! every display engine shows a flipped buffer as it is: a MediaTek one runs an extra pass over
+//! every flipped frame and holds the window's buffers longer, so the queue stays full and frames
+//! come late. So once a take waits, the window goes back to the blit without the flip, for the
+//! rest of the surface's life; going back and forth would pay for the compositor's switch each
+//! time. The first frames after every configure are not judged, since a new size allocates new
+//! buffers.
 //!
 //! Time is the signal because EGL does not tell how many buffers are out: a buffer's age counts
-//! the buffers the window rotates, free or not. Both clocks start before `eglMakeCurrent`,
-//! since a driver may take the buffer there, and with nothing left to flush.
-//!
-//! The offscreen target stays until the next configure: a full queue comes back within the
-//! same scroll, and allocating it again would land on a frame that is already late. The first
-//! frames after every configure are not judged, since a new size allocates new buffers.
+//! the buffers the window rotates, free or not. The clock starts before `eglMakeCurrent`, since
+//! a driver may take the buffer there, and with nothing left to flush.
 //!
 //! The window has no depth or stencil buffer and is a single color attachment, so a pass that
 //! draws into it with a depth attachment or more color attachments draws into a stand-in
@@ -92,13 +90,12 @@ pub(super) fn note_detour() {
     }
 }
 
-/// Logs, once per process, that a full window queue sent frames offscreen.
+/// Logs, once per process, that a full window queue sent a window back to the blit.
 pub(super) fn note_full_queue(wait: Duration) {
     static NOTED: AtomicBool = AtomicBool::new(false);
     if !NOTED.swap(true, Ordering::Relaxed) {
         log::info!(
-            "direct present: the window had no free buffer for {wait:?}; frames draw offscreen \
-             until it has one at once"
+            "direct present: the window had no free buffer for {wait:?}; it goes back to the blit"
         );
     }
 }
@@ -109,91 +106,26 @@ pub(super) fn note_full_queue(wait: Duration) {
 /// compositor releases a buffer, a few milliseconds into its next frame.
 pub(super) const BUFFER_WAIT: Duration = Duration::from_micros(1500);
 
-/// Decides, frame by frame, whether a direct window is drawn into or copied to.
+/// Judges the takes of a direct window's buffers.
 #[derive(Debug)]
 pub(super) struct Pacing {
     /// Frames whose take is not judged: the first ones allocate the window's buffers.
     warm_up: u8,
-    offscreen: bool,
-    /// Offscreen frames in a row whose take did not wait.
-    free: u8,
-    /// How many of those bring frames back to the window.
-    needed: u8,
-    /// Direct frames since frames came back to the window.
-    since_return: Option<u8>,
-}
-
-/// Where a frame is drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Target {
-    Window,
-    Offscreen,
-}
-
-/// Where a swapchain's next frame is drawn. One without a `direct` window always draws
-/// offscreen; a direct one only while `pacing` says so and its target exists.
-pub(super) fn frame_target(direct: bool, has_offscreen: bool, pacing: &Pacing) -> Target {
-    if !direct || (has_offscreen && pacing.offscreen()) {
-        Target::Offscreen
-    } else {
-        Target::Window
-    }
-}
-
-/// How `present` puts a frame on the window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ToWindow {
-    /// The frame was drawn into the window.
-    Drawn,
-    /// Copied flipped: GL presents rows the other way. A swapchain without a direct window.
-    FlippedCopy,
-    /// Copied unflipped, as the compositor flips a direct window. This copy's take of the
-    /// window's buffer is the one `Pacing` judges.
-    TimedCopy,
-}
-
-/// How `present` puts a frame drawn into `drawn` on the window of a swapchain.
-pub(super) fn to_window(direct: bool, drawn: Target, has_offscreen: bool) -> ToWindow {
-    match (drawn, has_offscreen) {
-        (Target::Offscreen, true) if direct => ToWindow::TimedCopy,
-        (Target::Offscreen, true) => ToWindow::FlippedCopy,
-        _ => ToWindow::Drawn,
-    }
 }
 
 impl Default for Pacing {
     fn default() -> Self {
         Self {
             warm_up: Self::WARM_UP,
-            offscreen: false,
-            free: 0,
-            needed: Self::FREE_FRAMES,
-            since_return: None,
         }
     }
 }
 
 impl Pacing {
     const WARM_UP: u8 = 8;
-    /// Offscreen frames whose take did not wait before frames draw into the window again.
-    const FREE_FRAMES: u8 = 3;
-    /// The most of them, about a second of frames.
-    const MAX_FREE_FRAMES: u8 = 96;
-    /// A wait within this many direct frames of a return doubles the next spell.
-    const PROBATION: u8 = 8;
 
-    /// Whether the next frame is drawn offscreen and copied to the window when presented.
-    pub(super) fn offscreen(&self) -> bool {
-        self.offscreen
-    }
-
-    /// Whether a direct swapchain needs its offscreen target created now.
-    pub(super) fn needs_target(&self, has_offscreen: bool) -> bool {
-        self.offscreen && !has_offscreen
-    }
-
-    /// Records how long the presented frame's take of the window's buffer lasted, `None` when
-    /// it was not timed. Returns whether frames go offscreen from now.
+    /// Records how long the presented direct frame's take of the window's buffer lasted, `None`
+    /// when it was not timed. Returns whether the window goes back to the blit.
     pub(super) fn presented(&mut self, wait: Option<Duration>) -> bool {
         let Some(wait) = wait else {
             return false;
@@ -202,29 +134,7 @@ impl Pacing {
             self.warm_up -= 1;
             return false;
         }
-        let waited = wait >= BUFFER_WAIT;
-        if !self.offscreen {
-            let on_probation = self.since_return.is_some_and(|n| n < Self::PROBATION);
-            if let Some(n) = &mut self.since_return {
-                *n = n.saturating_add(1);
-            }
-            if waited {
-                self.needed = if on_probation {
-                    self.needed.saturating_mul(2).min(Self::MAX_FREE_FRAMES)
-                } else {
-                    Self::FREE_FRAMES
-                };
-                self.offscreen = true;
-                self.free = 0;
-            }
-            return waited;
-        }
-        self.free = if waited { 0 } else { self.free + 1 };
-        if self.free >= self.needed {
-            self.offscreen = false;
-            self.since_return = Some(0);
-        }
-        false
+        wait >= BUFFER_WAIT
     }
 }
 
@@ -647,140 +557,35 @@ mod tests {
         for _ in 0..Pacing::WARM_UP {
             assert!(!pacing.presented(ms(40)));
         }
-        assert!(!pacing.offscreen());
         pacing
     }
 
     #[test]
     fn the_first_frames_may_wait_for_their_buffers() {
-        let mut pacing = warm();
-        assert!(!pacing.presented(ms(2)));
-        assert!(!pacing.offscreen());
-    }
-
-    #[test]
-    fn a_take_that_waited_sends_the_next_frames_offscreen() {
-        let mut pacing = warm();
-        // What the Motorola traces show: 0.15 ms with a free buffer, 3 ms with a full queue.
-        assert!(!pacing.presented(ms(2)));
-        assert!(pacing.presented(ms(30)));
-        assert!(pacing.offscreen());
-        // A copy whose take waits too says so only once.
-        assert!(!pacing.presented(ms(27)));
-        assert!(pacing.offscreen());
-    }
-
-    /// Offscreen frames until the window is drawn into again, with takes that do not wait.
-    fn spell(pacing: &mut Pacing) -> u32 {
-        let mut frames = 0;
-        while pacing.offscreen() {
-            pacing.presented(ms(2));
-            frames += 1;
+        let mut pacing = Pacing::default();
+        for _ in 0..Pacing::WARM_UP {
+            assert!(!pacing.presented(ms(300)));
         }
-        frames
+        assert!(pacing.presented(ms(300)));
     }
 
     #[test]
-    fn three_takes_that_did_not_wait_bring_frames_back() {
+    fn a_take_that_waited_sends_the_window_back_to_the_blit() {
         let mut pacing = warm();
-        pacing.presented(ms(30));
-        assert_eq!(spell(&mut pacing), 3);
-    }
-
-    #[test]
-    fn a_wait_right_after_a_return_doubles_the_spell() {
-        let mut pacing = warm();
-        pacing.presented(ms(30));
-        assert_eq!(spell(&mut pacing), 3);
-        // The copy did not wait where the direct frame does: the queue is still full.
-        pacing.presented(ms(30));
-        assert_eq!(spell(&mut pacing), 6);
-        pacing.presented(ms(2));
-        pacing.presented(ms(30));
-        assert_eq!(spell(&mut pacing), 12);
-        for expected in [24, 48, 96, 96] {
-            pacing.presented(ms(30));
-            assert_eq!(spell(&mut pacing), expected);
-        }
-        // Eight direct frames without a wait: the next one starts over.
-        for _ in 0..8 {
-            assert!(!pacing.presented(ms(2)));
-        }
-        pacing.presented(ms(30));
-        assert_eq!(spell(&mut pacing), 3);
-    }
-
-    #[test]
-    fn a_seventh_direct_frame_after_a_return_is_still_on_probation() {
-        let mut pacing = warm();
-        pacing.presented(ms(30));
-        spell(&mut pacing);
-        for _ in 0..7 {
-            pacing.presented(ms(2));
-        }
-        pacing.presented(ms(30));
-        assert_eq!(spell(&mut pacing), 6);
-    }
-
-    #[test]
-    fn only_a_direct_swapchain_with_a_target_follows_the_pacing() {
-        let mut pacing = warm();
-        assert_eq!(frame_target(false, true, &pacing), Target::Offscreen);
-        assert_eq!(frame_target(true, false, &pacing), Target::Window);
-        assert_eq!(frame_target(true, true, &pacing), Target::Window);
-        pacing.presented(ms(30));
-        assert_eq!(frame_target(true, true, &pacing), Target::Offscreen);
-        // The target is created by the present that saw the wait; until then, the window.
-        assert_eq!(frame_target(true, false, &pacing), Target::Window);
-        assert_eq!(frame_target(false, true, &pacing), Target::Offscreen);
-        spell(&mut pacing);
-        assert_eq!(frame_target(true, true, &pacing), Target::Window);
-    }
-
-    #[test]
-    fn only_an_offscreen_frame_is_copied_and_only_a_direct_copy_is_timed() {
-        use {Target::*, ToWindow::*};
-        // The compositor flips a direct window, so its copy must not.
-        assert_eq!(to_window(true, Offscreen, true), TimedCopy);
-        assert_eq!(to_window(false, Offscreen, true), FlippedCopy);
-        // A direct frame drawn while the target exists is not covered by a stale copy.
-        assert_eq!(to_window(true, Window, true), Drawn);
-        assert_eq!(to_window(true, Window, false), Drawn);
-    }
-
-    #[test]
-    fn the_offscreen_target_is_created_once() {
-        let mut pacing = warm();
-        assert!(!pacing.needs_target(false));
-        pacing.presented(ms(30));
-        assert!(pacing.needs_target(false));
-        assert!(!pacing.needs_target(true));
-        spell(&mut pacing);
-        assert!(!pacing.needs_target(false));
-    }
-
-    #[test]
-    fn frames_draw_direct_again_after_takes_that_did_not_wait() {
-        let mut pacing = warm();
-        pacing.presented(ms(30));
-        pacing.presented(ms(2));
-        pacing.presented(ms(2));
-        // One wait starts the count again.
-        pacing.presented(ms(30));
-        assert!(pacing.offscreen());
-        assert_eq!(spell(&mut pacing), 3);
+        // What the Motorola traces show: 0.2-0.4 ms with a free buffer, 3-17 ms with a full queue.
+        assert!(!pacing.presented(ms(4)));
+        assert!(!pacing.presented(ms(14)));
+        assert!(pacing.presented(ms(15)));
+        assert!(pacing.presented(ms(170)));
     }
 
     #[test]
     fn a_frame_that_was_not_timed_changes_nothing() {
         let mut pacing = warm();
-        assert!(!pacing.presented(None));
-        assert!(!pacing.offscreen());
-        pacing.presented(ms(30));
-        for _ in 0..10 {
-            pacing.presented(None);
+        for _ in 0..20 {
+            assert!(!pacing.presented(None));
         }
-        assert!(pacing.offscreen());
+        assert!(pacing.presented(ms(30)));
         // Nor does it count as warm-up.
         let mut cold = Pacing::default();
         for _ in 0..20 {
