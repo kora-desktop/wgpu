@@ -1667,7 +1667,8 @@ impl Surface {
                 flip_lost = true;
             }
         }
-        let to_blit = sc.window.is_some() && self.pacing.lock().presented(wait);
+        // Forced direct frames, with no flip, stay direct: they are for tests.
+        let to_blit = sc.flipped_window.is_some() && self.pacing.lock().presented(wait);
         let (internal_format, extent) = (sc.format_desc.internal, sc.extent);
         drop(swapchain);
         if to_blit {
@@ -1676,7 +1677,7 @@ impl Surface {
             match unsafe { create_offscreen(&gl, internal_format, extent) } {
                 // The frame just queued kept the flip; the next is copied upright without it.
                 Ok(offscreen) => match self.swapchain.write().as_mut() {
-                    Some(sc) if sc.window.is_some() => {
+                    Some(sc) if sc.flipped_window.is_some() => {
                         unsafe { dp::unflip_window(sc.flipped_window.take()) };
                         sc.window = None;
                         sc.offscreen = Some(offscreen);
