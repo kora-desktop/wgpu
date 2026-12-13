@@ -2051,6 +2051,8 @@ mod tests {
             map_pipeline_err(stages, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
             crate::PipelineError::Device(crate::DeviceError::OutOfMemory)
         ));
+        // The feature makes a lost device panic on purpose.
+        #[cfg(not(feature = "device_lost_panic"))]
         assert!(matches!(
             map_pipeline_err(stages, vk::Result::ERROR_DEVICE_LOST),
             crate::PipelineError::Device(crate::DeviceError::Lost)
