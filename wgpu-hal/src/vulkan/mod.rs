@@ -40,7 +40,7 @@ mod swapchain;
 pub use adapter::PhysicalDeviceFeatures;
 pub(crate) use pnext_chain::PnextChain;
 
-use alloc::{boxed::Box, ffi::CString, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, ffi::CString, format, sync::Arc, vec::Vec};
 use core::{
     borrow::Borrow,
     ffi::{c_void, CStr},
@@ -1908,18 +1908,21 @@ fn map_host_oom_and_ioca_err(err: vk::Result) -> crate::DeviceError {
     map_host_oom_err(err)
 }
 
-/// Maps
+/// Maps a failure to create a pipeline with the given `stages`.
 ///
-/// - VK_ERROR_OUT_OF_HOST_MEMORY
-/// - VK_ERROR_OUT_OF_DEVICE_MEMORY
-/// - VK_PIPELINE_COMPILE_REQUIRED_EXT
-/// - VK_ERROR_INVALID_SHADER_NV
-fn map_pipeline_err(err: vk::Result) -> crate::DeviceError {
-    // We don't use VK_EXT_pipeline_creation_cache_control
-    // VK_PIPELINE_COMPILE_REQUIRED_EXT
-    // We don't use VK_NV_glsl_shader
-    // VK_ERROR_INVALID_SHADER_NV
-    map_host_device_oom_err(err)
+/// A driver that cannot compile a shader may report any error, often `VK_ERROR_UNKNOWN`, and the
+/// device still works. Only running out of memory and losing the device are the device's errors;
+/// any other refuses this one pipeline.
+fn map_pipeline_err(stages: wgt::ShaderStages, err: vk::Result) -> crate::PipelineError {
+    match err {
+        vk::Result::ERROR_OUT_OF_HOST_MEMORY
+        | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+        | vk::Result::ERROR_DEVICE_LOST => map_host_device_oom_and_lost_err(err).into(),
+        err => crate::PipelineError::Linkage(
+            stages,
+            format!("the driver refused the pipeline: {err:?}"),
+        ),
+    }
 }
 
 /// Returns [`crate::DeviceError::Unexpected`] or panics if the `internal_error_panic`
@@ -2026,3 +2029,31 @@ where
 /// - Callback must not change anything to what the instance does not support.
 pub type CreateInstanceCallback<'this> =
     dyn for<'arg, 'pnext> FnOnce(CreateInstanceCallbackArgs<'arg, 'pnext, 'this>) + 'this;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pipeline_the_driver_refuses_is_not_a_device_error() {
+        let stages = wgt::ShaderStages::VERTEX_FRAGMENT;
+        for err in [
+            vk::Result::ERROR_UNKNOWN,
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+            vk::Result::ERROR_INVALID_SHADER_NV,
+        ] {
+            assert!(matches!(
+                map_pipeline_err(stages, err),
+                crate::PipelineError::Linkage(at, _) if at == stages
+            ));
+        }
+        assert!(matches!(
+            map_pipeline_err(stages, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+            crate::PipelineError::Device(crate::DeviceError::OutOfMemory)
+        ));
+        assert!(matches!(
+            map_pipeline_err(stages, vk::Result::ERROR_DEVICE_LOST),
+            crate::PipelineError::Device(crate::DeviceError::Lost)
+        ));
+    }
+}

@@ -44,6 +44,10 @@ Bottom level categories:
 
 ### Bug Fixes
 
+#### Vulkan
+
+- A pipeline the driver refuses is an internal error of that pipeline, and no longer loses the device. Its shader modules are freed too.
+
 #### Metal
 
 - Skip the render indirect command buffer probe in the iOS Simulator, whose device aborts the app on it instead of failing the probe.
