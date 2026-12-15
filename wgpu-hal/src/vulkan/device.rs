@@ -2399,20 +2399,23 @@ impl crate::Device for super::Device {
             .map(|it| it.raw)
             .unwrap_or(vk::PipelineCache::null());
 
-        let mut raw_vec = {
+        let created = {
             profiling::scope!("vkCreateGraphicsPipelines");
             unsafe {
                 self.shared
                     .raw
                     .create_graphics_pipelines(pipeline_cache, &vk_infos, None)
-                    .map_err(|(_, e)| super::map_pipeline_err(e))
-            }?
+            }
         };
-
-        let raw = raw_vec.pop().unwrap();
-        if let Some(label) = desc.label {
-            unsafe { self.shared.set_object_name(raw, label) };
-        }
+        let shader_stages = [
+            (&compiled_vs, wgt::ShaderStages::VERTEX),
+            (&compiled_ts, wgt::ShaderStages::TASK),
+            (&compiled_ms, wgt::ShaderStages::MESH),
+            (&compiled_fs, wgt::ShaderStages::FRAGMENT),
+        ]
+        .into_iter()
+        .filter(|(compiled, _)| compiled.is_some())
+        .fold(wgt::ShaderStages::empty(), |all, (_, stage)| all | stage);
 
         if let Some(CompiledStage {
             temp_raw_module: Some(raw_module),
@@ -2441,6 +2444,14 @@ impl crate::Device for super::Device {
         }) = compiled_fs
         {
             unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
+        }
+
+        let raw = created
+            .map_err(|(_, e)| super::map_pipeline_err(shader_stages, e))?
+            .pop()
+            .unwrap();
+        if let Some(label) = desc.label {
+            unsafe { self.shared.set_object_name(raw, label) };
         }
 
         self.counters.render_pipelines.add(1);
@@ -2482,23 +2493,25 @@ impl crate::Device for super::Device {
             .map(|it| it.raw)
             .unwrap_or(vk::PipelineCache::null());
 
-        let mut raw_vec = {
+        let created = {
             profiling::scope!("vkCreateComputePipelines");
             unsafe {
                 self.shared
                     .raw
                     .create_compute_pipelines(pipeline_cache, &vk_infos, None)
-                    .map_err(|(_, e)| super::map_pipeline_err(e))
-            }?
+            }
         };
-
-        let raw = raw_vec.pop().unwrap();
-        if let Some(label) = desc.label {
-            unsafe { self.shared.set_object_name(raw, label) };
-        }
 
         if let Some(raw_module) = compiled.temp_raw_module {
             unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
+        }
+
+        let raw = created
+            .map_err(|(_, e)| super::map_pipeline_err(wgt::ShaderStages::COMPUTE, e))?
+            .pop()
+            .unwrap();
+        if let Some(label) = desc.label {
+            unsafe { self.shared.set_object_name(raw, label) };
         }
 
         self.counters.compute_pipelines.add(1);
@@ -2620,15 +2633,14 @@ impl crate::Device for super::Device {
             .ray_tracing_pipelines
             .as_ref()
             .unwrap();
-        let pipelines = unsafe {
+        let created = unsafe {
             fns.create_ray_tracing_pipelines(
                 vk::DeferredOperationKHR::null(),
                 pipeline_cache,
                 &create_infos,
                 None,
             )
-            .map_err(|(_, e)| super::map_pipeline_err(e))
-        }?;
+        };
 
         if let Some(raw_module) = compiled_ray_gen.temp_raw_module {
             unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
@@ -2644,6 +2656,17 @@ impl crate::Device for super::Device {
         {
             unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
         }
+
+        let pipelines = created.map_err(|(_, e)| {
+            let mut shader_stages = wgt::ShaderStages::RAY_GENERATION | wgt::ShaderStages::MISS;
+            for group in desc.intersection {
+                shader_stages |= wgt::ShaderStages::CLOSEST_HIT;
+                if group.any_hit.is_some() {
+                    shader_stages |= wgt::ShaderStages::ANY_HIT;
+                }
+            }
+            super::map_pipeline_err(shader_stages, e)
+        })?;
 
         self.counters.ray_tracing_pipelines.add(1);
 
