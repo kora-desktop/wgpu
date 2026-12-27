@@ -581,7 +581,12 @@ impl super::Instance {
             crate::InstanceError::with_source(String::from("WaylandSurface failed"), err)
         })?;
 
-        Ok(self.create_surface_from_vk_surface_khr(surface, None))
+        let surface =
+            crate::vulkan::swapchain::NativeSurface::from_vk_surface_khr(self, surface, None);
+        Ok(super::Surface {
+            swapchain: RwLock::new(None),
+            inner: Box::new(surface.remember_support()),
+        })
     }
 
     fn create_surface_android(

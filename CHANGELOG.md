@@ -52,6 +52,12 @@ Bottom level categories:
 
 - Skip the render indirect command buffer probe in the iOS Simulator, whose device aborts the app on it instead of failing the probe.
 
+### Performance
+
+#### Vulkan
+
+- Ask what a Wayland surface supports once, not on every configuration. Mesa waits for the compositor on each question, which held up every frame of a window that changes size.
+
 ## v31.0.1 (2026-12-04)
 
 ### Bug Fixes

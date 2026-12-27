@@ -15,6 +15,42 @@ use crate::vulkan::{
     DeviceShared, InstanceShared, PnextChain,
 };
 
+/// The present modes and formats a driver supports on a surface.
+#[derive(Clone)]
+struct SurfaceSupport {
+    present_modes: Vec<vk::PresentModeKHR>,
+    formats: Vec<vk::SurfaceFormatKHR>,
+}
+
+/// Remembers the [`SurfaceSupport`] of a Wayland surface between configurations.
+///
+/// Mesa answers both queries by opening a new registry and waiting for two or three round
+/// trips to the compositor, every time. A window that changes size asks on every frame.
+#[derive(Clone, Default)]
+struct RememberedSupport(Arc<Mutex<Option<(vk::PhysicalDevice, SurfaceSupport)>>>);
+
+impl RememberedSupport {
+    fn get_or_query(
+        &self,
+        physical_device: vk::PhysicalDevice,
+        query: impl FnOnce() -> Option<SurfaceSupport>,
+    ) -> Option<SurfaceSupport> {
+        let mut remembered = self.0.lock();
+        match &*remembered {
+            Some((device, support)) if *device == physical_device => Some(support.clone()),
+            _ => {
+                let support = query()?;
+                *remembered = Some((physical_device, support.clone()));
+                Some(support)
+            }
+        }
+    }
+
+    fn forget(&self) {
+        *self.0.lock() = None;
+    }
+}
+
 pub(crate) struct NativeSurface {
     raw: vk::SurfaceKHR,
     functor: khr::surface::Instance,
@@ -29,6 +65,8 @@ pub(crate) struct NativeSurface {
     /// Set only through
     /// [`Surface::set_next_swapchain_create_chain()`](crate::vulkan::Surface::set_next_swapchain_create_chain).
     next_swapchain_create_chain: Mutex<Option<PnextChain>>,
+    /// `Some` only for Wayland surfaces.
+    remembered_support: Option<RememberedSupport>,
 }
 
 impl NativeSurface {
@@ -47,7 +85,15 @@ impl NativeSurface {
             #[cfg(windows)]
             hdr_source: hwnd.map(|wh| crate::auxil::dxgi::hdr::DxgiHdrSource::new(wh.0)),
             next_swapchain_create_chain: Mutex::new(None),
+            remembered_support: None,
         }
+    }
+
+    /// Queries the present modes and formats once, until the driver says that the surface
+    /// has changed.
+    pub fn remember_support(mut self) -> Self {
+        self.remembered_support = Some(RememberedSupport::default());
+        self
     }
 
     pub fn as_raw(&self) -> vk::SurfaceKHR {
@@ -59,6 +105,43 @@ impl NativeSurface {
     /// See [`Surface::set_next_swapchain_create_chain()`](crate::vulkan::Surface::set_next_swapchain_create_chain).
     pub unsafe fn set_next_swapchain_create_chain(&self, chain: *mut core::ffi::c_void) {
         *self.next_swapchain_create_chain.lock() = Some(PnextChain::new(chain));
+    }
+
+    fn query_support(&self, adapter: &crate::vulkan::Adapter) -> Option<SurfaceSupport> {
+        let present_modes = {
+            profiling::scope!("vkGetPhysicalDeviceSurfacePresentModesKHR");
+            match unsafe {
+                self.functor
+                    .get_physical_device_surface_present_modes(adapter.raw, self.raw)
+            } {
+                Ok(present_modes) => present_modes,
+                Err(e) => {
+                    log::error!("get_physical_device_surface_present_modes: {e}");
+                    // Per definition of `SurfaceCapabilities`, there must be at least one present mode.
+                    return None;
+                }
+            }
+        };
+
+        let formats = {
+            profiling::scope!("vkGetPhysicalDeviceSurfaceFormatsKHR");
+            match unsafe {
+                self.functor
+                    .get_physical_device_surface_formats(adapter.raw, self.raw)
+            } {
+                Ok(formats) => formats,
+                Err(e) => {
+                    log::error!("get_physical_device_surface_formats: {e}");
+                    // Per definition of `SurfaceCapabilities`, there must be at least one present format.
+                    return None;
+                }
+            }
+        };
+
+        Some(SurfaceSupport {
+            present_modes,
+            formats,
+        })
     }
 }
 
@@ -130,40 +213,18 @@ impl Surface for NativeSurface {
             None
         };
 
-        let raw_present_modes = {
-            profiling::scope!("vkGetPhysicalDeviceSurfacePresentModesKHR");
-            match unsafe {
-                self.functor
-                    .get_physical_device_surface_present_modes(adapter.raw, self.raw)
-            } {
-                Ok(present_modes) => present_modes,
-                Err(e) => {
-                    log::error!("get_physical_device_surface_present_modes: {e}");
-                    // Per definition of `SurfaceCapabilities`, there must be at least one present mode.
-                    return None;
-                }
+        let support = match &self.remembered_support {
+            Some(remembered) => {
+                remembered.get_or_query(adapter.raw, || self.query_support(adapter))
             }
-        };
-
-        let raw_surface_formats = {
-            profiling::scope!("vkGetPhysicalDeviceSurfaceFormatsKHR");
-            match unsafe {
-                self.functor
-                    .get_physical_device_surface_formats(adapter.raw, self.raw)
-            } {
-                Ok(formats) => formats,
-                Err(e) => {
-                    log::error!("get_physical_device_surface_formats: {e}");
-                    // Per definition of `SurfaceCapabilities`, there must be at least one present format.
-                    return None;
-                }
-            }
-        };
+            None => self.query_support(adapter),
+        }?;
 
         // Group the driver's (format, color space) pairs into one entry per
         // format, preserving the driver's format order.
         let mut formats: Vec<wgt::SurfaceFormatCapabilities> = Vec::new();
-        for (format, color_space) in raw_surface_formats
+        for (format, color_space) in support
+            .formats
             .into_iter()
             .filter_map(conv::map_vk_surface_formats)
         {
@@ -185,7 +246,8 @@ impl Surface for NativeSurface {
             maximum_frame_latency: (caps.min_image_count - 1)..=(max_image_count - 1), // Note this can't underflow since both `min_image_count` is at least one and we already patched `max_image_count`.
             current_extent,
             usage: conv::map_vk_image_usage(caps.supported_usage_flags),
-            present_modes: raw_present_modes
+            present_modes: support
+                .present_modes
                 .into_iter()
                 .flat_map(conv::map_vk_present_mode)
                 .collect(),
@@ -262,6 +324,9 @@ impl Surface for NativeSurface {
         let raw = match result {
             Ok(swapchain) => swapchain,
             Err(error) => {
+                if let Some(remembered) = &self.remembered_support {
+                    remembered.forget();
+                }
                 return Err(match error {
                     vk::Result::ERROR_SURFACE_LOST_KHR
                     | vk::Result::ERROR_INITIALIZATION_FAILED => crate::SurfaceError::Lost,
@@ -326,6 +391,7 @@ impl Surface for NativeSurface {
             present_semaphores,
             next_present_time: None,
             next_present_chain: None,
+            remembered_support: self.remembered_support.clone(),
         }))
     }
 
@@ -398,6 +464,9 @@ pub(crate) struct NativeSwapchain {
     /// Set only through
     /// [`Surface::set_next_present_chain()`](crate::vulkan::Surface::set_next_present_chain).
     next_present_chain: Option<PnextChain>,
+
+    /// Shared with the surface, to forget when the driver says that it has changed.
+    remembered_support: Option<RememberedSupport>,
 }
 
 impl Drop for NativeSwapchain {
@@ -514,7 +583,7 @@ impl Swapchain for NativeSwapchain {
         let acquire_fence = self.fence.unwrap_or_else(vk::Fence::null);
 
         // will block if no image is available
-        let (index, suboptimal) = match unsafe {
+        let acquired = unsafe {
             profiling::scope!("vkAcquireNextImageKHR");
             self.functor.acquire_next_image(
                 self.raw,
@@ -522,7 +591,9 @@ impl Swapchain for NativeSwapchain {
                 acquire_semaphore_guard.acquire,
                 acquire_fence,
             )
-        } {
+        };
+        self.forget_support_if_changed(acquired.map(|(_, suboptimal)| suboptimal));
+        let (index, suboptimal) = match acquired {
             // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
             // See the comment in `Queue::present`.
             #[cfg(target_os = "android")]
@@ -679,7 +750,9 @@ impl Swapchain for NativeSwapchain {
 
         let suboptimal = {
             profiling::scope!("vkQueuePresentKHR");
-            unsafe { self.functor.queue_present(queue.raw, &vk_info) }.map_err(|error| {
+            let presented = unsafe { self.functor.queue_present(queue.raw, &vk_info) };
+            self.forget_support_if_changed(presented);
+            presented.map_err(|error| {
                 match error {
                     vk::Result::ERROR_OUT_OF_DATE_KHR => crate::SurfaceError::Outdated,
                     vk::Result::ERROR_SURFACE_LOST_KHR => crate::SurfaceError::Lost,
@@ -733,6 +806,21 @@ impl NativeSwapchain {
     /// See [`Surface::set_next_present_chain()`](crate::vulkan::Surface::set_next_present_chain).
     pub unsafe fn set_next_present_chain(&mut self, chain: *mut core::ffi::c_void) {
         self.next_present_chain = Some(PnextChain::new(chain));
+    }
+
+    /// Forgets the remembered support when a frame's result says that the surface has changed,
+    /// as it does when a window moves to another GPU's display.
+    fn forget_support_if_changed(&self, suboptimal: Result<bool, vk::Result>) {
+        let changed = match suboptimal {
+            Ok(suboptimal) => suboptimal,
+            Err(error) => matches!(
+                error,
+                vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_SURFACE_LOST_KHR
+            ),
+        };
+        if let (true, Some(remembered)) = (changed, &self.remembered_support) {
+            remembered.forget();
+        }
     }
 
     /// Mark the current frame finished, advancing to the next acquire semaphore.
@@ -1005,5 +1093,46 @@ impl<'a> SwapchainSubmissionSemaphoreGuard for NativeSwapchainSubmissionSemaphor
         self.present_semaphores_guard
             .get_submit_signal_semaphore(device)
             .map(SemaphoreType::Binary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ash::vk::Handle as _;
+
+    use super::*;
+
+    #[test]
+    fn support_is_queried_again_only_for_another_gpu_or_a_changed_surface() {
+        let remembered = RememberedSupport::default();
+        let mut queries = 0;
+        let mut ask = |gpu| {
+            let support = remembered.get_or_query(vk::PhysicalDevice::from_raw(gpu), || {
+                queries += 1;
+                Some(SurfaceSupport {
+                    present_modes: vec![vk::PresentModeKHR::from_raw(queries)],
+                    formats: vec![],
+                })
+            });
+            support.unwrap().present_modes[0].as_raw()
+        };
+
+        assert_eq!([ask(1), ask(1), ask(1)], [1, 1, 1]);
+        assert_eq!([ask(2), ask(2)], [2, 2]);
+        remembered.forget();
+        assert_eq!([ask(2), ask(2)], [3, 3]);
+    }
+
+    #[test]
+    fn a_failed_support_query_is_not_remembered() {
+        let remembered = RememberedSupport::default();
+        let gpu = vk::PhysicalDevice::from_raw(1);
+        assert!(remembered.get_or_query(gpu, || None).is_none());
+
+        let support = SurfaceSupport {
+            present_modes: vec![vk::PresentModeKHR::FIFO],
+            formats: vec![],
+        };
+        assert!(remembered.get_or_query(gpu, || Some(support)).is_some());
     }
 }
